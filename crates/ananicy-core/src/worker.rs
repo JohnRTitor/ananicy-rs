@@ -1,14 +1,17 @@
 use lru::LruCache;
 use {
     crate::{
-        cgroup::CgroupIdentity, config::ConfigSnapshot, cpuset::CpuSet, rules::Rule,
+        cgroup::CgroupIdentity,
+        config::{ConfigSnapshot, ForeignCpuWeightPolicy},
+        cpuset::CpuSet,
+        rules::Rule,
         spawn_named_thread,
     },
     std::{
         num::NonZeroUsize,
         sync::{
             atomic::{AtomicBool, Ordering::SeqCst},
-            mpsc::Receiver,
+            mpsc::{Receiver, RecvTimeoutError},
         },
         time::{Duration, Instant},
     },
@@ -27,6 +30,37 @@ use {
 /// an inline capacity independently.
 pub type Tids = SmallVec<[i32; 8]>;
 
+/// Typed classification of a cgroup failure, kept in `ananicy-core` so the
+/// core crate stays independent of the Linux-specific `ananicy-platform` crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupFailureKind {
+    InvalidName,
+    Foreign,
+    ProtectedPid,
+    NotFound,
+    NoController,
+    Busy,
+    Gone,
+    PermissionDenied,
+    Io,
+}
+
+impl std::fmt::Display for CgroupFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => f.write_str("invalid cgroup name"),
+            Self::Foreign => f.write_str("target is outside the delegated cgroup"),
+            Self::ProtectedPid => f.write_str("protected PID (<= 1)"),
+            Self::NotFound => f.write_str("cgroup or control file not found"),
+            Self::NoController => f.write_str("no cgroup hierarchy or controller available"),
+            Self::Busy => f.write_str("cgroup is busy (EBUSY)"),
+            Self::Gone => f.write_str("process no longer exists (ESRCH)"),
+            Self::PermissionDenied => f.write_str("permission denied"),
+            Self::Io => f.write_str("cgroup I/O error"),
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum PlatformError {
     #[error("Not found")]
@@ -39,6 +73,11 @@ pub enum PlatformError {
     Unsupported,
     #[error("Invalid cpuset: {0}")]
     InvalidCpuset(String),
+    #[error("Cgroup error: {kind}")]
+    Cgroup {
+        kind: CgroupFailureKind,
+        errno: Option<i32>,
+    },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -87,16 +126,30 @@ pub trait PlatformActions: Send + Sync {
         sched: &str,
         rtprio: u32,
     ) -> Result<(), PlatformError>;
-    fn set_io_priority(&self, pid: i32, ioclass: &str, ionice: i32) -> Result<(), PlatformError>;
+    fn set_io_priority(
+        &self,
+        pid: i32,
+        tids: &[i32],
+        ioclass: &str,
+        ionice: i32,
+    ) -> Result<(), PlatformError>;
     fn set_oom_score_adj(&self, pid: i32, oom_score_adj: i32) -> Result<(), PlatformError>;
     fn add_pid_to_cgroup(&self, pid: i32, cgroup: &str) -> Result<(), PlatformError>;
-    fn set_cpu_weight(&self, pid: i32, weight: u32) -> Result<(), PlatformError>;
+    fn set_cpu_weight(
+        &self,
+        pid: i32,
+        weight: u32,
+        policy: ForeignCpuWeightPolicy,
+    ) -> Result<(), PlatformError>;
     fn set_affinity(&self, pid: i32, tids: &[i32], cpuset: &CpuSet) -> Result<(), PlatformError>;
 }
 
 enum RuleApplication {
     Applied,
     NoApplicable,
+    /// The only attribute that applied was one the daemon deliberately skips
+    /// (for example `sched: deadline`). Not an error and not "inapplicable".
+    Skipped,
     Partial(PlatformError),
 }
 
@@ -163,7 +216,20 @@ impl Worker {
         // is constant for the process, so it is not part of the key.
         let mut parsed_cpusets: HashMap<Box<str>, CpuSet> = HashMap::new();
 
-        while let Ok(p) = self.receiver.recv() {
+        // A blocking `recv()` kept the worker alive forever when shutdown was
+        // requested without a signal — benchmark mode sets the flag from a timer
+        // or from this loop itself, and the monitor's `join` then had nothing
+        // that would close the channel. Poll with a short timeout so the flag is
+        // noticed promptly, and still stop on a genuine disconnect.
+        loop {
+            if self.shutdown_flag.load(SeqCst) {
+                break;
+            }
+            let p = match self.receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(p) => p,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             processed_count += 1;
 
             if let Some(limit) = self.benchmark_count
@@ -172,8 +238,9 @@ impl Worker {
                 self.shutdown_flag.store(true, SeqCst);
             }
 
-            if p.identity.pid.0 == 0 {
-                // Ignore PID 0 (swapper/idle thread) to prevent warning floods
+            if p.identity.pid.0 <= 1 {
+                // PID 0 is the swapper/idle thread; PID 1 is init/systemd.
+                // Neither may be retuned by a user-authored rule.
                 continue;
             }
 
@@ -211,6 +278,20 @@ impl Worker {
             let mut is_realtime = self.platform.is_realtime(p.identity.pid.0);
 
             if let Some(rule) = rule {
+                // An event can sit in an unbounded channel while the pid it
+                // names exits and is reused. Re-read the start time immediately
+                // before applying anything (and only when a rule matched, so
+                // unmatched events do not pay an extra /proc/<pid>/stat read).
+                if let Some(expected) = p.start_time
+                    && self.platform.get_start_time(p.identity.pid.0) != Some(expected)
+                {
+                    debug!(
+                        "Process {}({}) was recycled before its rule could be applied",
+                        p.name, p.identity.pid.0
+                    );
+                    continue;
+                }
+
                 let cfg = self.config.get();
                 let do_log_applied_rule = cfg.log_applied_rule;
 
@@ -248,6 +329,14 @@ impl Worker {
                                 p.identity.pid.0
                             );
                         }
+                    }
+                    Ok(RuleApplication::Skipped) => {
+                        debug!(
+                            name = %p.name,
+                            pid = p.identity.pid.0,
+                            rule = ?rule,
+                            "Matched rule's only applicable attribute was skipped"
+                        );
                     }
                     Ok(RuleApplication::NoApplicable) => {
                         debug!(
@@ -365,7 +454,7 @@ impl Worker {
         // would not take. Every attribute below therefore records its failure here
         // and moves on, rather than returning, and the rule is reported as
         // partially applied if anything at all got through.
-        let mut partial_failure = None;
+        let mut failures: Vec<PlatformError> = Vec::new();
 
         if cfg.apply_nice
             && let Some(nice) = rule.nice()
@@ -377,7 +466,7 @@ impl Worker {
             match self.platform.set_priority(p.identity.pid.0, tids, nice) {
                 Ok(()) => applied_any = true,
                 Err(e) => {
-                    partial_failure.get_or_insert(e);
+                    failures.push(e);
                 }
             }
         }
@@ -394,7 +483,7 @@ impl Worker {
             {
                 Ok(()) => applied_any = true,
                 Err(e) => {
-                    partial_failure.get_or_insert(e);
+                    failures.push(e);
                 }
             }
         }
@@ -407,25 +496,21 @@ impl Worker {
                 "Setting scheduler of {}({}) to {}",
                 p.name, p.identity.pid.0, sched
             );
-            match self
+            let outcome = self
                 .platform
-                .set_sched(p.identity.pid.0, tids, sched, rtprio)
-            {
-                Ok(()) => {
-                    applied_any = true;
-                    // The sample taken before the rule was applied is stale for
-                    // a rule that changes the policy: `fifo`/`rr` with the
-                    // default `rtprio` of 1 makes the task realtime immediately,
-                    // while `normal`/`batch`/`idle` puts an RT task back into
-                    // the fair class. Ask again now, before the `cpu.weight`
-                    // mirror and the cgroup decision below. A failed policy
-                    // change cannot change the class, so there is nothing to
-                    // re-check on that path.
-                    *is_realtime = self.platform.is_realtime(p.identity.pid.0);
-                }
-                Err(e) => {
-                    partial_failure.get_or_insert(e);
-                }
+                .set_sched(p.identity.pid.0, tids, sched, rtprio);
+            // The sample taken before the rule was applied is stale for a rule
+            // that changes the policy. Re-read on *any* outcome: `deadline`
+            // demotes the task to SCHED_NORMAL but returns Skipped, and a
+            // partial per-thread failure leaves some threads in the new class.
+            applied_any |= outcome.is_ok();
+            // A partial per-thread failure can still have changed the leader's
+            // class, and the deadline fallback returns Skipped after demoting.
+            // Re-read unconditionally; the extra stat read is worth a correct
+            // realtime/cgroup decision.
+            *is_realtime = self.platform.is_realtime(p.identity.pid.0);
+            if let Err(e) = outcome {
+                failures.push(e);
             }
         }
 
@@ -457,7 +542,11 @@ impl Worker {
         {
             let weight = (100.0 * 1.25f64.powf(-(nice as f64))) as u32;
             let weight = weight.clamp(1, 10000);
-            match self.platform.set_cpu_weight(p.identity.pid.0, weight) {
+            match self.platform.set_cpu_weight(
+                p.identity.pid.0,
+                weight,
+                cfg.foreign_cgroup_cpu_weight_policy,
+            ) {
                 Ok(()) => {
                     applied_any = true;
                     debug!("Applied cpu.weight {} for {}", weight, p.name);
@@ -481,11 +570,11 @@ impl Worker {
             );
             match self
                 .platform
-                .set_io_priority(p.identity.pid.0, ioclass, ionice)
+                .set_io_priority(p.identity.pid.0, tids, ioclass, ionice)
             {
                 Ok(()) => applied_any = true,
                 Err(e) => {
-                    partial_failure.get_or_insert(e);
+                    failures.push(e);
                 }
             }
         }
@@ -500,7 +589,7 @@ impl Worker {
             match self.platform.set_oom_score_adj(p.identity.pid.0, oom_adj) {
                 Ok(()) => applied_any = true,
                 Err(e) => {
-                    partial_failure.get_or_insert(e);
+                    failures.push(e);
                 }
             }
         }
@@ -528,7 +617,7 @@ impl Worker {
             match self.platform.add_pid_to_cgroup(p.identity.pid.0, cgroup) {
                 Ok(()) => applied_any = true,
                 Err(e) => {
-                    partial_failure.get_or_insert(e);
+                    failures.push(e);
                 }
             }
         }
@@ -586,23 +675,49 @@ impl Worker {
                         {
                             Ok(()) => applied_any = true,
                             Err(e) => {
-                                partial_failure.get_or_insert(e);
+                                failures.push(e);
                             }
                         }
                     }
                     None => {
-                        partial_failure
-                            .get_or_insert(PlatformError::InvalidCpuset(cpuset_str.to_string()));
+                        failures.push(PlatformError::InvalidCpuset(cpuset_str.to_string()));
                     }
                 }
             }
         }
 
-        match (applied_any, partial_failure) {
-            // Nothing was applied and something failed: the rule did not take
-            // effect at all, which is a failure rather than a partial one. A rule
-            // whose only attribute was refused is the common case, and reporting
-            // it as "partially failed" would understate it.
+        // Report the most significant failure, not merely the first: a benign
+        // NotFound or a declared Skipped used to mask a later PermissionDenied.
+        let mut skipped = None;
+        let mut not_found = None;
+        let mut real = None;
+        for failure in failures {
+            // These arms are exclusive: a guard that fails would fall through
+            // to the catch-all and promote a duplicate low-severity error to
+            // "real", masking a later permission failure.
+            match failure {
+                PlatformError::Skipped(_) => {
+                    if skipped.is_none() {
+                        skipped = Some(failure);
+                    }
+                }
+                PlatformError::NotFound => {
+                    if not_found.is_none() {
+                        not_found = Some(failure);
+                    }
+                }
+                other => {
+                    if real.is_none() {
+                        real = Some(other);
+                    }
+                }
+            }
+        }
+        let chosen = real.or(not_found).or(skipped);
+        match (applied_any, chosen) {
+            // A rule whose only problem was a declared skip is not a failure;
+            // logging it at error level would cry wolf for a valid rule.
+            (false, Some(PlatformError::Skipped(_))) => Ok(RuleApplication::Skipped),
             (false, Some(e)) => Err(e),
             (_, Some(e)) => Ok(RuleApplication::Partial(e)),
             (true, None) => Ok(RuleApplication::Applied),

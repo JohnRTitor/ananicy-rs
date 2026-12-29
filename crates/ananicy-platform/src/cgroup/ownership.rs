@@ -87,10 +87,19 @@ const DELEGATED_SUBGROUP: &str = "delegated";
 ///
 /// `own_cgroup` is the v2 path from `/proc/self/cgroup`, passed in by the
 /// discovery path so tests can supply a hermetic value.
+#[cfg(test)]
 fn usable_root(root: PathBuf, mount_point: &Path, own_cgroup: Option<&str>) -> PathBuf {
-    if root.file_name().and_then(|name| name.to_str()) != Some(DELEGATED_SUBGROUP) {
-        return root;
-    }
+    usable_root_with(root, mount_point, own_cgroup, has_trusted_delegate_xattr)
+}
+
+fn usable_root_with(
+    root: PathBuf,
+    mount_point: &Path,
+    own_cgroup: Option<&str>,
+    has_trusted_delegate: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let is_delegated_subgroup =
+        root.file_name().and_then(|name| name.to_str()) == Some(DELEGATED_SUBGROUP);
     let Some(parent) = root.parent() else {
         return root;
     };
@@ -103,10 +112,28 @@ fn usable_root(root: PathBuf, mount_point: &Path, own_cgroup: Option<&str>) -> P
     if parent == mount_point || !parent.starts_with(mount_point) {
         return root;
     }
+    if !is_delegated_subgroup {
+        let trusted = has_trusted_delegate(parent);
+        if !trusted {
+            if has_user_delegate_xattr(parent) {
+                debug!(
+                    "Cgroup v2: {} has user.delegate (hint only, not proof); refusing step-up.",
+                    parent.display()
+                );
+            }
+            return root;
+        }
+    }
     if !parent.join("cgroup.procs").exists() || has_tasks(parent) {
         return root;
     }
-    if !own_cgroup.is_some_and(|own| parent_is_own_unit(parent, mount_point, own)) {
+    if !own_cgroup.is_some_and(|own| {
+        if is_delegated_subgroup {
+            parent_is_own_unit(parent, mount_point, own)
+        } else {
+            parent_matches_own_cgroup(parent, mount_point, own)
+        }
+    }) {
         debug!(
             "Cgroup v2: Not stepping from {} into {}: the parent is empty but is not \
              the parent of this process's own cgroup.",
@@ -124,15 +151,6 @@ fn usable_root(root: PathBuf, mount_point: &Path, own_cgroup: Option<&str>) -> P
     parent.to_path_buf()
 }
 
-/// The candidate parent is provably this unit's cgroup only when the process's
-/// own cgroup is exactly `parent/delegated`.
-///
-/// `/proc/self/cgroup` is the only source of that path: with
-/// `DelegateSubgroup=delegated`, systemd places the daemon in
-/// `…/<unit>.service/delegated` and delegates `…/<unit>.service` to it. A
-/// different process that creates a cgroup named `delegated` cannot make its
-/// parent match the path this daemon actually runs in. A `..` component is
-/// rejected before the value is joined to the mount point.
 fn parent_is_own_unit(parent: &Path, mount_point: &Path, own_cgroup: &str) -> bool {
     if own_cgroup.split('/').any(|part| part == "..") {
         return false;
@@ -143,16 +161,58 @@ fn parent_is_own_unit(parent: &Path, mount_point: &Path, own_cgroup: &str) -> bo
         && own.starts_with(mount_point)
 }
 
+fn parent_matches_own_cgroup(parent: &Path, mount_point: &Path, own_cgroup: &str) -> bool {
+    if own_cgroup.split('/').any(|part| part == "..") {
+        return false;
+    }
+    let own = mount_point.join(own_cgroup.trim_start_matches('/'));
+    own.parent() == Some(parent) && own.starts_with(mount_point)
+}
+
+fn has_xattr(path: &Path, name: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: both pointers are valid NUL-terminated C strings; size=0 queries
+    // existence/length without writing into any buffer.
+    let len = unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    len >= 0
+}
+
+fn has_trusted_delegate_xattr(path: &Path) -> bool {
+    has_xattr(path, b"trusted.delegate")
+}
+
+fn has_user_delegate_xattr(path: &Path) -> bool {
+    has_xattr(path, b"user.delegate")
+}
+
+/// Shared `cgroup.procs` emptiness check used by both ownership discovery and
+/// lifecycle reconciliation. Unreadable files fail closed (not empty).
+pub(crate) fn cgroup_procs_is_empty(cgroup: &Path) -> bool {
+    match read_to_string(cgroup.join("cgroup.procs")) {
+        Ok(list) => list.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
 /// Whether a cgroup currently holds any process.
 ///
 /// `cgroup.procs` lists one pid per line, so an empty file is a cgroup with no
 /// processes in it. A file that cannot be read is reported as holding tasks, so an
 /// unreadable cgroup is never mistaken for an empty one.
 fn has_tasks(cgroup: &Path) -> bool {
-    match read_to_string(cgroup.join("cgroup.procs")) {
-        Ok(list) => !list.trim().is_empty(),
-        Err(_) => true,
-    }
+    !cgroup_procs_is_empty(cgroup)
+}
+
+/// Checks whether a cgroup directory exposes the `cpu` controller.
+fn base_has_cpu_controller(dir: &Path) -> bool {
+    read_to_string(dir.join("cgroup.controllers"))
+        .is_ok_and(|controllers| controllers.split_whitespace().any(|c| c == "cpu"))
 }
 
 /// A `/proc/self/cgroup` value is relative to the cgroup mount. Reject values
@@ -173,19 +233,29 @@ fn path_within_mount(value: &str, mount_point: &Path) -> bool {
 /// For systemd services, this is typically something like `/sys/fs/cgroup/system.slice/ananicy.service`.
 pub fn discover_delegated_root(mount_point: &Path) -> Option<PathBuf> {
     let content = read_to_string("/proc/self/cgroup").ok()?;
-    for line in content.lines() {
-        if line.starts_with("0::") {
-            let path = line.trim_start_matches("0::");
-            let path = path.trim_start_matches('/');
+    discover_delegated_root_in(
+        mount_point,
+        &content,
+        is_writable,
+        base_has_cpu_controller,
+        has_trusted_delegate_xattr,
+    )
+}
+
+/// Hermetic core of [`discover_delegated_root`], parameterized for testing
+/// multi-mount, `0::/`, missing-controller, and `trusted.delegate` cases.
+pub fn discover_delegated_root_in(
+    mount_point: &Path,
+    proc_cgroup: &str,
+    is_writable_fn: impl Fn(&Path) -> bool,
+    has_cpu_controller: impl Fn(&Path) -> bool,
+    has_trusted_delegate: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for line in proc_cgroup.lines() {
+        if let Some(raw_path) = line.strip_prefix("0::") {
+            let path = raw_path.trim_start_matches('/');
 
             // Reject transient systemd scopes (e.g. app-org.chromium.Chromium-1234.scope).
-            // When ananicy-rs is launched via `sudo` from a user shell, /proc/self/cgroup
-            // inherits the shell's cgroup, which is typically a .scope created by
-            // systemd-logind. Root can write to any cgroup.procs file, so the
-            // is_writable check below would incorrectly pass, causing ananicy-rs to
-            // adopt a foreign scope as its delegated root. This leads to move_pid
-            // writing PIDs into cgroups managed by systemd, producing EINVAL errors.
-            // Only .service cgroups (our own systemd unit) are valid delegation targets.
             if path.ends_with(".scope") {
                 warn!(
                     "Cgroup v2: Detected manual execution inside a transient .scope ('{}'). \
@@ -207,10 +277,29 @@ pub fn discover_delegated_root(mount_point: &Path) -> Option<PathBuf> {
 
             let full_path = mount_point.join(path.trim_start_matches('/'));
 
-            // Check if we actually have write access to it.
-            // A good heuristic for delegation is if we can write to cgroup.procs
-            if is_writable(&full_path.join("cgroup.procs")) {
-                return Some(usable_root(full_path, mount_point, Some(path)));
+            // `0::/` makes the mount point itself the "delegated root". On a
+            // normal host that marks every cgroup on the machine as Owned and
+            // allows `+cpu` at the hierarchy root.
+            if full_path == mount_point {
+                warn!(
+                    "Cgroup v2: /proc/self/cgroup reports the hierarchy root; refusing to \
+                     treat it as a delegated root. Cgroup mutations are disabled."
+                );
+                continue;
+            }
+
+            // Check write access and that the cpu controller is actually
+            // delegated at this base (or its stepped-up unit parent).
+            if is_writable_fn(&full_path.join("cgroup.procs")) {
+                let candidate =
+                    usable_root_with(full_path, mount_point, Some(path), &has_trusted_delegate);
+                if has_cpu_controller(&candidate) {
+                    return Some(candidate);
+                }
+                debug!(
+                    "Cgroup v2: Delegated candidate {} lacks the cpu controller in cgroup.controllers",
+                    candidate.display()
+                );
             }
         }
     }
@@ -492,5 +581,55 @@ mod procfs_path_tests {
                 "{good:?} is a legitimate path under the mount"
             );
         }
+    }
+
+    #[test]
+    fn discover_delegated_root_in_checks_root_cpu_and_trusted_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path();
+        let unit = mount.join("system.slice/ananicy.service");
+        let sub = unit.join("custom-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(unit.join("cgroup.procs"), "").unwrap();
+        std::fs::write(sub.join("cgroup.procs"), "4242\n").unwrap();
+
+        // `0::/` is refused.
+        assert_eq!(
+            super::discover_delegated_root_in(mount, "0::/\n", |_| true, |_| true, |_| false),
+            None
+        );
+        // Missing `cpu` in delegated base `cgroup.controllers` is refused.
+        assert_eq!(
+            super::discover_delegated_root_in(
+                mount,
+                "0::/system.slice/ananicy.service/custom-sub\n",
+                |_| true,
+                |_| false,
+                |_| false
+            ),
+            None
+        );
+        // Non-`delegated` subgroup does NOT step up without trusted.delegate.
+        assert_eq!(
+            super::discover_delegated_root_in(
+                mount,
+                "0::/system.slice/ananicy.service/custom-sub\n",
+                |_| true,
+                |_| true,
+                |_| false
+            ),
+            Some(sub.clone())
+        );
+        // With trusted.delegate xattr on the empty parent unit, step-up succeeds.
+        assert_eq!(
+            super::discover_delegated_root_in(
+                mount,
+                "0::/system.slice/ananicy.service/custom-sub\n",
+                |_| true,
+                |_| true,
+                |p| p == unit
+            ),
+            Some(unit)
+        );
     }
 }

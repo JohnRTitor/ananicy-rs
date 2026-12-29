@@ -1,12 +1,14 @@
 use std::{
-    io,
+    fmt, io,
     num::NonZeroUsize,
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
-    thread::available_parallelism,
+    thread,
     time::Duration,
 };
+
+use ananicy_core::config::ForeignCpuWeightPolicy;
 
 use {
     lru::LruCache,
@@ -66,10 +68,16 @@ fn write_control_line_with_retry(
     attempts: u8,
 ) -> io::Result<()> {
     let mut last = None;
-    for _ in 0..attempts {
+    for attempt in 0..attempts {
         match write_control_line(writer, line) {
             Ok(()) => return Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EINTR)) => {
+                // EINVAL here is typically a task in TASK_NEW, which lasts
+                // longer than back-to-back syscalls. runc sleeps 30 ms between
+                // its attempts; without a pause all retries hit the same state.
+                if attempt + 1 < attempts {
+                    thread::sleep(Duration::from_millis(30));
+                }
                 last = Some(e)
             }
             Err(e) => return Err(e),
@@ -187,13 +195,87 @@ fn joined(base: &Path, segments: &[&str]) -> PathBuf {
 /// existing rule files use names (`.scope`, `.slice`, `@`, `_`) that a strict
 /// `[alnum|-|_]` allowlist would reject. Since no component can be `..` and
 /// the result is relative, it cannot normalize outside the cgroup mount.
+/// Names the kernel or systemd reserves for their own cgroup files and the
+/// daemon's own delegation layout. A `.cgroups` rule must not be able to name
+/// one of these (systemd applies the same rule to `DelegateSubgroup=`).
+const RESERVED_CGROUP_NAMES: [&str; 7] = [
+    "delegated",
+    ".control",
+    "cgroup.procs",
+    "cgroup.threads",
+    "cgroup.subtree_control",
+    "tasks",
+    "notify_on_release",
+];
+
+/// Parses a Linux cpulist string such as `"0-7,12-15"` into a CPU count.
+pub fn parse_online_cpus(content: &str) -> Option<u64> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if let Some((start, end)) = part.split_once('-') {
+            let start: u64 = start.trim().parse().ok()?;
+            let end: u64 = end.trim().parse().ok()?;
+            if end < start {
+                return None;
+            }
+            total = total.checked_add(end - start + 1)?;
+        } else {
+            let _: u64 = part.parse().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Returns the number of online CPUs on the machine (matching `ananicy-cpp`'s
+/// "percent of machine" semantics, ignoring process affinity and cgroup quotas).
+pub fn online_cpu_count() -> u64 {
+    if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/online")
+        && let Some(count) = parse_online_cpus(&content)
+    {
+        return count;
+    }
+    // SAFETY: sysconf with `_SC_NPROCESSORS_ONLN` takes no pointers.
+    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if count > 0 { count as u64 } else { 1 }
+}
+
+/// Whether a cgroup rule name needs escaping or contains disallowed characters.
+pub fn cg_needs_escape(name: &str) -> bool {
+    name.is_empty()
+        || name.chars().any(char::is_control)
+        || name.starts_with(' ')
+        || name.ends_with(' ')
+        || name.contains('\\')
+        || !ananicy_core::rules::cgroup_name_within_bounds(name)
+}
+
 pub fn resolve_rule_name(name: &str) -> CgroupResult<&str> {
+    let absolute = name.starts_with('/');
     let relative = name.strip_prefix('/').unwrap_or(name);
+    // An empty *relative* name would resolve to the delegated root itself and
+    // let a `.rules` entry migrate processes into the daemon's own cgroup.
+    // Absolute "/" remains resolvable (it is then refused as Foreign).
     let valid = !name.chars().any(char::is_control)
+        && ananicy_core::rules::cgroup_name_within_bounds(name)
+        && (absolute || !relative.is_empty())
         && (relative.is_empty()
-            || relative
-                .split('/')
-                .all(|part| !part.is_empty() && part != ".." && part != "."));
+            || relative.split('/').all(|part| {
+                !part.is_empty()
+                    && part != ".."
+                    && part != "."
+                    && (absolute || !cg_needs_escape(part))
+                    // Reserved names apply to relative rule names only. An
+                    // absolute path from /proc/<pid>/cgroup legitimately
+                    // contains `delegated` on the shipped unit; rejecting it
+                    // would silently disable the nice -> cpu.weight mirror.
+                    && (absolute || !RESERVED_CGROUP_NAMES.contains(&part))
+            }));
     if valid {
         Ok(relative)
     } else {
@@ -227,11 +309,12 @@ fn bandwidth_us(cores: u64, quota: u32, period: u64) -> u64 {
 
 /// Writes the cgroup v1 period, then the quota.
 ///
-/// A v1 `cpu.cfs_period_us` write can fail with `EINVAL` if the quota currently
-/// in the file is not a valid multiple of the new period. crun and runc handle
-/// this by temporarily setting the quota to `-1` (unlimited), retrying the
-/// period, and then writing the intended quota. The normal case keeps the
-/// period-then-quota order and issues only those two writes.
+/// A v1 `cpu.cfs_period_us` write can fail with `EINVAL` when the old quota
+/// divided by the new period would exceed the parent's allowance. crun defers
+/// the period in that case, writes the *intended* quota first and then retries
+/// the period. Writing `-1` (unlimited) as an interim value, as this used to,
+/// could itself be rejected by a limited parent — and if the retry then failed
+/// the cgroup was left with no cap at all.
 fn v1_write_period_then_quota(
     period_line: &[u8],
     quota_line: &[u8],
@@ -239,20 +322,29 @@ fn v1_write_period_then_quota(
     mut write_quota: impl FnMut(&[u8]) -> CgroupResult<()>,
 ) -> CgroupResult<()> {
     match write_period(period_line) {
-        Ok(()) => {}
+        Ok(()) => write_quota(quota_line),
         Err(e) if is_errno(&e, libc::EINVAL) => {
-            write_quota(b"-1\n")?;
-            write_period(period_line)?;
+            write_quota(quota_line)?;
+            write_period(period_line)
         }
-        Err(e) => return Err(e),
+        Err(e) => Err(e),
     }
-    write_quota(quota_line)
+}
+
+#[derive(Clone)]
+struct CpuCountSource(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl fmt::Debug for CpuCountSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<cpu_count>")
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct CgroupManager {
     info: CgroupInfo,
     delegated_root: Option<PathBuf>,
+    cpu_count: CpuCountSource,
     /// Cgroups already reported as having no bandwidth control file.
     ///
     /// Behind an `Arc` because the manager lives in a process-global and is
@@ -272,6 +364,12 @@ pub struct CgroupManager {
     /// cgroup that hits one should still be reported if it later hits the
     /// other. Shared across clones for the same reason as the first cache.
     reported_weight_write_failures: Arc<Mutex<LruCache<PathBuf, ()>>>,
+    /// Foreign cgroups already warned about when `foreign_cgroup_cpu_weight_policy=warn`.
+    reported_foreign_weight: Arc<Mutex<LruCache<PathBuf, ()>>>,
+    /// Parents where enabling `+cpu` failed. Adoption on every reload retries
+    /// the write, so without this cache one broken unit emits one warning per
+    /// `.cgroups` rule per reload.
+    reported_controller_failures: Arc<Mutex<LruCache<PathBuf, ()>>>,
 }
 
 /// How many cgroups the "already reported" set remembers. Comfortably above the
@@ -307,8 +405,11 @@ impl CgroupManager {
         Self {
             info,
             delegated_root,
+            cpu_count: CpuCountSource(Arc::new(online_cpu_count)),
             reported_weightless: Arc::new(Mutex::new(reported_cache())),
             reported_weight_write_failures: Arc::new(Mutex::new(reported_cache())),
+            reported_foreign_weight: Arc::new(Mutex::new(reported_cache())),
+            reported_controller_failures: Arc::new(Mutex::new(reported_cache())),
         }
     }
 
@@ -318,9 +419,19 @@ impl CgroupManager {
         Self {
             info,
             delegated_root,
+            cpu_count: CpuCountSource(Arc::new(online_cpu_count)),
             reported_weightless: Arc::new(Mutex::new(reported_cache())),
             reported_weight_write_failures: Arc::new(Mutex::new(reported_cache())),
+            reported_foreign_weight: Arc::new(Mutex::new(reported_cache())),
+            reported_controller_failures: Arc::new(Mutex::new(reported_cache())),
         }
+    }
+
+    /// Overrides the CPU count source used for `CPUQuota` calculations (tests).
+    #[doc(hidden)]
+    pub fn with_cpu_count(mut self, cpu_count: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.cpu_count = CpuCountSource(Arc::new(cpu_count));
+        self
     }
 
     pub fn info(&self) -> &CgroupInfo {
@@ -379,9 +490,11 @@ impl CgroupManager {
         target: &Path,
         message: impl FnOnce() -> String,
     ) {
-        let Ok(mut seen) = cache.lock() else {
-            return;
-        };
+        // Recover a poisoned cache rather than silencing every future
+        // diagnostic for the rest of the process lifetime.
+        let mut seen = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Borrowed check before the owned insert. `to_path_buf` copies the whole
         // path, and this is called for every process in a cgroup that has
         // already been reported, where the copy would be thrown away again.
@@ -516,7 +629,18 @@ impl CgroupManager {
         let mut retries = 0;
         for attempt in 0..attempts {
             match remove_dir(target) {
+                // A concurrent reload or another writer may have removed the
+                // directory after our emptiness check. That is the state we
+                // wanted, not a failure.
                 Ok(()) => return Ok(retries),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(retries),
+                Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+                // Empty child cgroups are not processes, so the population
+                // check cannot see them. Retrying EBUSY twenty times then
+                // failing hides the real reason; treat it as terminal.
+                Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
+                    return Err(CgroupError::Busy);
+                }
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
                     // The kernel can briefly keep a cgroup busy while another
                     // writer moves its last process out. Give up after the
@@ -532,10 +656,113 @@ impl CgroupManager {
         }
         Err(CgroupError::Busy)
     }
-}
+    /// Enables the `cpu` controller on `dir` if it is ours and the kernel
+    /// exposes the control file. Read-before-write keeps repeated writes out
+    /// of the single-writer `cgroup.subtree_control`; failure is warned about
+    /// once rather than fatal, as it has always been for this daemon.
+    fn enable_cpu_on(&self, dir: &Path) {
+        if self.info.version != CgroupVersion::V2 {
+            return;
+        }
+        let subtree_control = dir.join("cgroup.subtree_control");
+        if !subtree_control.exists() {
+            return;
+        }
+        let cpu_enabled = fs::read_to_string(&subtree_control).is_ok_and(|controllers| {
+            controllers
+                .split_whitespace()
+                .any(|c| c == "cpu" || c == "+cpu")
+        });
+        if cpu_enabled {
+            return;
+        }
+        // The delegated root's own parent is still systemd's: never enable a
+        // controller above the delegation boundary.
+        if CgroupOwnership::classify(dir, self.delegated_root.as_deref(), true)
+            == CgroupOwnership::Foreign
+        {
+            return;
+        }
+        if let Err(e) = open_control(dir, "cgroup.subtree_control").and_then(|mut f| {
+            f.write_all(b"+cpu\n")
+                .map_err(|e| control_error(&subtree_control, e))
+        }) {
+            // A cgroup holding processes cannot become an inner node
+            // ("no internal process"), so this is the case where CPU rules
+            // will silently do nothing. Adoption retries this on every reload,
+            // so warn once per parent rather than once per rule per reload.
+            let parent = dir.to_path_buf();
+            let message = format!(
+                "Could not enable the cpu controller on {}: {}. Cgroups created under it \
+                 will have no cpu.max or cpu.weight, so CPUQuota and CPUWeight rules \
+                 cannot be applied to them.",
+                dir.display(),
+                e
+            );
+            Self::report_once(&self.reported_controller_failures, &parent, || message);
+        }
+    }
 
-impl CgroupController for CgroupManager {
-    fn ensure_child(&self, name: &str) -> CgroupResult<PathBuf> {
+    /// Makes sure every Owned directory from the delegation root down to and
+    /// including `dir` exists and has `+cpu` enabled before a child is created
+    /// below it. Nested rule names need this: a single `create_dir_all` would
+    /// otherwise leave intermediates with no controllers at all.
+    ///
+    /// `create` should be true only on the creation path; adoption walks the
+    /// existing prefix without creating anything. Returns the directories
+    /// created by this call so the caller can register them for cleanup, and
+    /// rolls them back if a later step fails.
+    pub fn ensure_cpu_on_prefix(&self, dir: &Path, create: bool) -> CgroupResult<Vec<PathBuf>> {
+        let base = self
+            .delegated_root
+            .as_deref()
+            .unwrap_or(&self.info.mount_point);
+        // A parent above the delegation boundary is not ours to configure.
+        // The caller's own ownership check still refuses a Foreign *target*;
+        // here we simply have nothing to enable (the empty-name case resolves
+        // to the delegated root, whose parent is a systemd slice).
+        let Ok(relative) = dir.strip_prefix(base) else {
+            return Ok(Vec::new());
+        };
+        let mut current = base.to_path_buf();
+        let mut created_dirs = Vec::new();
+        self.enable_cpu_on(&current);
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                for created in created_dirs.iter().rev() {
+                    let _ = fs::remove_dir(created);
+                }
+                return Err(CgroupError::InvalidName(dir.display().to_string()));
+            };
+            current.push(name);
+            if !current.exists() && create {
+                if let Err(e) = no_symlink_component(&current, &self.info.mount_point) {
+                    for created in created_dirs.iter().rev() {
+                        let _ = fs::remove_dir(created);
+                    }
+                    return Err(e);
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => created_dirs.push(current.clone()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        for created in created_dirs.iter().rev() {
+                            let _ = fs::remove_dir(created);
+                        }
+                        return Err(control_error(&current, e));
+                    }
+                }
+            }
+            self.enable_cpu_on(&current);
+        }
+        Ok(created_dirs)
+    }
+
+    /// Creates `name` (and any missing Owned intermediate directories) and
+    /// returns `(target_dir, created_dirs)` so callers can register every
+    /// directory created by this run for reconciliation. Rolls back newly
+    /// created intermediates if creating the leaf fails.
+    pub fn ensure_child_tracking(&self, name: &str) -> CgroupResult<(PathBuf, Vec<PathBuf>)> {
         let target_dir = self.resolve_target(name)?;
         // Check the existing ancestors before `create_dir_all` can follow a
         // symlink out of the delegated subtree. The mount point is the trusted
@@ -550,80 +777,41 @@ impl CgroupController for CgroupManager {
 
         match ownership {
             CgroupOwnership::Legacy => {
-                if !target_dir.exists()
-                    && let Err(e) = fs::create_dir_all(&target_dir)
-                {
-                    error!("ensure_child(V1): Failed to create cgroup {}: {}", name, e);
-                    return Err(control_error(&target_dir, e));
+                let mut created_dirs = Vec::new();
+                if !target_dir.exists() {
+                    if let Err(e) = fs::create_dir_all(&target_dir) {
+                        error!("ensure_child(V1): Failed to create cgroup {}: {}", name, e);
+                        return Err(control_error(&target_dir, e));
+                    }
+                    created_dirs.push(target_dir.clone());
                 }
-                Ok(target_dir)
+                Ok((target_dir, created_dirs))
             }
             CgroupOwnership::Owned => {
-                // Owned v2 behavior: ensure subtree control on parent before creating child
-                if let Some(parent) = target_dir.parent() {
-                    let subtree_control = parent.join("cgroup.subtree_control");
-                    if subtree_control.exists() {
-                        // Read before writing: systemd (or an earlier call)
-                        // may already have enabled cpu, and a repeated write
-                        // is needless traffic into the single-writer subtree.
-                        let cpu_enabled =
-                            fs::read_to_string(&subtree_control).is_ok_and(|controllers| {
-                                // The kernel reports enabled controllers as
-                                // bare names; a plain test file may still
-                                // hold the `+cpu` line that was written.
-                                controllers
-                                    .split_whitespace()
-                                    .any(|c| c == "cpu" || c == "+cpu")
-                            });
-                        // An Owned target can sit directly on the delegated
-                        // root, whose own parent is still Foreign. Never
-                        // enable controllers above the delegation boundary.
-                        let parent_owned = CgroupOwnership::classify(
-                            parent,
-                            self.delegated_root.as_deref(),
-                            self.info.version == CgroupVersion::V2,
-                        ) != CgroupOwnership::Foreign;
-                        if !cpu_enabled && parent_owned {
-                            match open_control(parent, "cgroup.subtree_control").and_then(
-                                |mut f| {
-                                    f.write_all(b"+cpu\n")
-                                        .map_err(|e| control_error(&subtree_control, e))
-                                },
-                            ) {
-                                Ok(()) => {}
-                                Err(e) => {
-                                    // The kernel refuses `+cpu` on a cgroup that has
-                                    // processes in it ("no internal process" rule,
-                                    // cgroup_vet_subtree_control_enable()). A delegated
-                                    // unit's own cgroup always has one: the service
-                                    // itself. Without `cpu` in the parent's
-                                    // subtree_control the cgroup about to be created
-                                    // has no `cpu.max` and no `cpu.weight`, so every
-                                    // `CPUQuota`/`CPUWeight` in a `.cgroups` rule and
-                                    // every nice-mirroring weight below it silently
-                                    // does nothing. That is worth one line, once, at
-                                    // the level an operator is reading.
-                                    warn!(
-                                        "Could not enable the cpu controller on {}: {}. \
-                                         Cgroups created under it will have no cpu.max \
-                                         and no cpu.weight, so CPUQuota and CPUWeight \
-                                         rules cannot be applied to them.",
-                                        parent.display(),
-                                        e
-                                    );
-                                }
+                // Enable `+cpu` on the whole Owned prefix first. For a nested
+                // name the intermediate directories do not exist yet, so they
+                // have to be created one level at a time with their parent's
+                // controller already enabled.
+                let mut created_dirs = if let Some(parent) = target_dir.parent() {
+                    self.ensure_cpu_on_prefix(parent, true)?
+                } else {
+                    Vec::new()
+                };
+
+                if !target_dir.exists() {
+                    match fs::create_dir(&target_dir) {
+                        Ok(()) => created_dirs.push(target_dir.clone()),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            for created in created_dirs.iter().rev() {
+                                let _ = fs::remove_dir(created);
                             }
+                            error!("ensure_child(V2): Failed to create cgroup {}: {}", name, e);
+                            return Err(control_error(&target_dir, e));
                         }
                     }
                 }
-
-                if !target_dir.exists()
-                    && let Err(e) = fs::create_dir_all(&target_dir)
-                {
-                    error!("ensure_child(V2): Failed to create cgroup {}: {}", name, e);
-                    return Err(control_error(&target_dir, e));
-                }
-                Ok(target_dir)
+                Ok((target_dir, created_dirs))
             }
             CgroupOwnership::Foreign => {
                 debug!(
@@ -634,8 +822,20 @@ impl CgroupController for CgroupManager {
             }
         }
     }
+}
+
+impl CgroupController for CgroupManager {
+    fn ensure_child(&self, name: &str) -> CgroupResult<PathBuf> {
+        self.ensure_child_tracking(name).map(|(target, _)| target)
+    }
 
     fn move_pid(&self, pid: i32, target: &Path) -> CgroupResult<()> {
+        if pid <= 1 {
+            return Err(CgroupError::ProtectedPid(pid));
+        }
+        if self.info.version == CgroupVersion::None {
+            return Err(CgroupError::NoController);
+        }
         let ownership = CgroupOwnership::classify(
             target,
             self.delegated_root.as_deref(),
@@ -697,7 +897,10 @@ impl CgroupController for CgroupManager {
         // guard that prevents one. All that is available here is to make the
         // window as small as possible, and to be honest in the message about what
         // has occurred.
-        let Some(start_time_before) = crate::procfs::get_start_time(pid) else {
+        // The kernel acts on `pid_to_write`, so that is the identity to guard.
+        // For a non-leader TID the input pid may be a different thread whose
+        // start time is not the one that identifies the moved task group.
+        let Some(start_time_before) = crate::procfs::get_start_time(pid_to_write) else {
             return Err(CgroupError::Gone);
         };
 
@@ -717,8 +920,8 @@ impl CgroupController for CgroupManager {
             return Err(control_error(&procs_path, e));
         }
 
-        match crate::procfs::get_start_time(pid) {
-            // Unchanged identity: the pid we checked is the pid the kernel moved.
+        match crate::procfs::get_start_time(pid_to_write) {
+            // Unchanged identity: the task we checked is the one the kernel moved.
             Some(after) if after == start_time_before => {}
             // The pid is gone. Either it died in the window, in which case the
             // write found nothing to move and there is nothing to undo, or it
@@ -741,7 +944,7 @@ impl CgroupController for CgroupManager {
                      write (start time {}), so {} — not the process that was inspected — is \
                      now in {:?}. This cannot be undone; expect the new process to be \
                      mis-tuned until it exits.",
-                    pid, start_time_before, after, pid_to_write, target,
+                    pid_to_write, start_time_before, after, pid_to_write, target,
                 );
                 return Err(CgroupError::Gone);
             }
@@ -752,6 +955,9 @@ impl CgroupController for CgroupManager {
     }
 
     fn set_cpu_max(&self, target: &Path, quota: CpuQuota) -> CgroupResult<()> {
+        if self.info.version == CgroupVersion::None {
+            return Err(CgroupError::NoController);
+        }
         let ownership = CgroupOwnership::classify(
             target,
             self.delegated_root.as_deref(),
@@ -766,11 +972,9 @@ impl CgroupController for CgroupManager {
             return Err(CgroupError::Foreign);
         }
 
-        // The number of CPUs the quota is a percentage of. `available_parallelism`
-        // is what the reference uses too, and it is what `sched_getaffinity`
-        // reports, so it is the machine's CPU count unless the unit pins the
-        // daemon — which a `.cgroups` rule cannot see and cannot correct.
-        let logical_cores = available_parallelism().map(|n| n.get()).unwrap_or(1) as u64;
+        // Percent of online CPUs (matching `ananicy-cpp` "percent of machine"
+        // semantics rather than affinity/quota-limited `available_parallelism`).
+        let logical_cores = (self.cpu_count.0)().max(1);
 
         // `period * cores * quota / 100` in `u32` wraps on any machine with more
         // than ~430 CPUs at a 100% quota: 100_000 * 430 * 100 is 4.3e9, one more
@@ -795,7 +999,10 @@ impl CgroupController for CgroupManager {
                 }
             }
             CpuQuota::Percentage(percent) => {
-                let clamped = percent.clamp(0, 100);
+                // Zero means zero CPU time on cgroup v2, not "unset". The
+                // rule parser rejects it, and the library enforces the same
+                // invariant for callers that bypass the parser.
+                let clamped = percent.clamp(1, 100);
                 let quota_val = bandwidth_us(logical_cores, clamped, period);
                 if self.info.version == CgroupVersion::V2 {
                     control_line(&mut quota_buf, format_args!("{quota_val} {period}\n"))
@@ -846,6 +1053,20 @@ impl CgroupController for CgroupManager {
     }
 
     fn set_cpu_weight(&self, target: &Path, weight: u32) -> CgroupResult<()> {
+        self.set_cpu_weight_with_policy(target, weight, ForeignCpuWeightPolicy::Warn)
+    }
+}
+
+impl CgroupManager {
+    pub fn set_cpu_weight_with_policy(
+        &self,
+        target: &Path,
+        weight: u32,
+        policy: ForeignCpuWeightPolicy,
+    ) -> CgroupResult<()> {
+        if self.info.version == CgroupVersion::None {
+            return Err(CgroupError::NoController);
+        }
         let ownership = CgroupOwnership::classify(
             target,
             self.delegated_root.as_deref(),
@@ -853,12 +1074,31 @@ impl CgroupController for CgroupManager {
         );
 
         if ownership == CgroupOwnership::Foreign {
-            // Resource tuning is allowed outside the delegated root only when
-            // the kernel has already exposed the controller file.
-            debug!(
-                "set_cpu_weight: Target {:?} is outside the delegated cgroup; attempting optional resource tuning if available",
-                target
-            );
+            match policy {
+                ForeignCpuWeightPolicy::Skip => {
+                    debug!(
+                        "set_cpu_weight: Skipping foreign target {:?} (foreign_cgroup_cpu_weight_policy=skip)",
+                        target
+                    );
+                    return Err(CgroupError::Foreign);
+                }
+                ForeignCpuWeightPolicy::Warn => {
+                    let message = format!(
+                        "Writing cpu.weight to foreign cgroup {}: systemd owns this cgroup and \
+                         may overwrite the value on reload or property updates. Set \
+                         foreign_cgroup_cpu_weight_policy=skip for strict single-writer \
+                         containment, or =allow to silence this warning.",
+                        target.display()
+                    );
+                    Self::report_once(&self.reported_foreign_weight, target, || message);
+                }
+                ForeignCpuWeightPolicy::Allow => {
+                    debug!(
+                        "set_cpu_weight: Target {:?} is outside the delegated cgroup; attempting optional resource tuning (foreign_cgroup_cpu_weight_policy=allow)",
+                        target
+                    );
+                }
+            }
         }
 
         if self.info.version == CgroupVersion::V2 {
@@ -1021,10 +1261,11 @@ mod tests {
     }
 
     /// The v1 write order is period, quota, and nothing else in the normal
-    /// case. When the period is refused with `EINVAL`, the quota is temporarily
-    /// set to `-1`, the period is retried, and the intended quota restored.
+    /// case. When the period is refused with `EINVAL`, the intended quota is
+    /// written before the period is retried — never `-1`, which would leave a
+    /// limited parent rejecting the retry and the cgroup uncapped if it failed.
     #[test]
-    fn v1_period_write_retries_after_clearing_the_quota() {
+    fn v1_period_write_retries_after_setting_the_intended_quota() {
         let lines = std::cell::RefCell::new(Vec::<String>::new());
         let mut period_fails = 1usize;
         let result = v1_write_period_then_quota(
@@ -1051,12 +1292,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(
             lines.borrow().as_slice(),
-            [
-                "period: 1000000\n",
-                "quota: -1\n",
-                "period: 1000000\n",
-                "quota: 500000\n",
-            ]
+            ["period: 1000000\n", "quota: 500000\n", "period: 1000000\n",]
         );
 
         // A different errno is not retried, so the intended quota is not

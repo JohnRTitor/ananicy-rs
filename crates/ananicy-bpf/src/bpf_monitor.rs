@@ -56,6 +56,9 @@ pub struct BpfMonitor {
     // We must keep the skeleton alive so the BPF program stays attached.
     #[allow(dead_code)]
     skel: AnanicyCppSkel<'static>,
+    /// Set by the perf-buffer loss callback and consumed by the daemon so a
+    /// long-lived monitor that overruns still triggers a recovery scan.
+    events_lost: Arc<AtomicBool>,
 }
 
 /// libbpf's own diagnostics, forwarded to stderr when `--verbose` is given.
@@ -114,12 +117,25 @@ impl BpfMonitor {
             ananicy_platform::memstats::Snapshot::read().summary(),
         );
 
-        Ok(Self { skel })
+        Ok(Self {
+            skel,
+            events_lost: Arc::new(AtomicBool::new(false)),
+        })
     }
 
-    pub fn listen(&mut self, tx: Sender<Process>, shutdown_flag: Arc<AtomicBool>) {
+    /// `on_ready` runs once the perf buffer is built and events can actually
+    /// be delivered; `on_loss` runs inside the poll loop so recovery does not
+    /// have to wait for `listen` to return (which only happens on shutdown).
+    pub fn listen(
+        &mut self,
+        tx: Sender<Process>,
+        shutdown_flag: Arc<AtomicBool>,
+        on_ready: impl FnOnce(),
+        on_loss: impl Fn(),
+    ) {
         let tx_clone = tx.clone();
         let shutdown_on_channel_close = shutdown_flag.clone();
+        let events_lost = Arc::clone(&self.events_lost);
 
         let perf_buffer = PerfBufferBuilder::new(&self.skel.maps.events)
             .sample_cb(move |_cpu: i32, data: &[u8]| {
@@ -152,8 +168,10 @@ impl BpfMonitor {
                     shutdown_on_channel_close.store(true, Relaxed);
                 }
             })
-            .lost_cb(|cpu: i32, count: u64| {
-                error!("Lost {} BPF events on CPU {}", count, cpu);
+            .lost_cb(move |_cpu: i32, _count: u64| {
+                // The daemon logs and recovers on its rate-limited callback;
+                // logging here would emit one line per perf-buffer read.
+                events_lost.store(true, Relaxed);
             })
             .build();
 
@@ -163,12 +181,16 @@ impl BpfMonitor {
             return;
         };
 
+        on_ready();
         loop {
             if shutdown_flag.load(Relaxed) {
                 break;
             }
             if let Err(e) = perf_buffer.poll(Duration::from_millis(100)) {
                 error!("Error polling BPF perf buffer: {}", e);
+            }
+            if self.events_lost.swap(false, Relaxed) {
+                on_loss();
             }
         }
     }

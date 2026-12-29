@@ -119,9 +119,7 @@ fn test_cgroup_manager_v2_write_files() {
             .is_ok(),
         "Should successfully set cpu.max in Owned subtree"
     );
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(1);
+    let cores = ananicy_platform::cgroup::manager::online_cpu_count();
     let expected_quota = 100_000u64.saturating_mul(cores).saturating_mul(50) / 100;
     let content = fs::read_to_string(child_path.join("cpu.max")).unwrap();
     assert_eq!(
@@ -270,7 +268,11 @@ fn a_name_is_resolved_relative_to_the_delegated_root() {
         Some(info.mount_point.clone()),
         "the hierarchy root itself is addressable"
     );
-    assert_eq!(manager.resolve_target_dir(""), Some(ananicy_service));
+    assert_eq!(
+        manager.resolve_target_dir(""),
+        None,
+        "an empty rule name must not resolve to the delegated root"
+    );
 }
 
 #[test]
@@ -367,9 +369,7 @@ fn all_v1_control_files_receive_their_exact_values() {
     );
     assert!(manager.set_cpu_weight(&child, 200).is_ok());
 
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(1);
+    let cores = ananicy_platform::cgroup::manager::online_cpu_count();
     let expected_quota = 1_000_000u64.saturating_mul(cores).saturating_mul(50) / 100;
     assert_eq!(
         fs::read_to_string(child.join("cpu.cfs_period_us")).unwrap(),
@@ -490,8 +490,9 @@ fn a_foreign_parent_never_receives_a_cpu_enablement() {
     let slice_control = mount_point.join("system.slice/cgroup.subtree_control");
     fs::write(&slice_control, "").unwrap();
 
-    // An empty rule name resolves to the delegated root itself.
-    assert_eq!(manager.ensure_child("").unwrap(), ananicy_service);
+    // An empty rule name must be refused: it would otherwise resolve to the
+    // delegated root and let a rule tune the daemon's own cgroup.
+    assert!(manager.ensure_child("").is_err());
     assert_eq!(
         fs::read_to_string(&slice_control).unwrap(),
         "",
@@ -543,9 +544,7 @@ fn the_recording_controller_keeps_every_control_line() {
         .owned_cgroup("recorded.scope", &["cpu.max", "cpu.weight"]);
     assert!(fake.set_cpu_max(&target, CpuQuota::Percentage(25)).is_ok());
     assert!(fake.set_cpu_weight(&target, 300).is_ok());
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(1);
+    let cores = ananicy_platform::cgroup::manager::online_cpu_count();
     assert_eq!(
         fake.lines_for("cpu.max"),
         [format!("{} 100000\n", 100_000 * cores * 25 / 100)]
@@ -566,10 +565,10 @@ fn the_recording_controller_keeps_every_control_line() {
 /// writes the kernel's `max` (v2) / `-1` (v1) rather than a zero-bandwidth
 /// limit. A percentage above 100 is clamped by the manager as before.
 ///
-/// `Percentage(0)` is included at this boundary even though the runtime rejects
-/// `CPUQuota = 0` when it parses a rule and leaves the field unset: the manager
-/// is a public library API, and its write path still has to render the value it
-/// is given rather than silently substituting a different one.
+/// `Percentage(0)` is included at this boundary: the runtime rejects
+/// `CPUQuota = 0` when parsing a rule, and the manager enforces the same
+/// invariant for direct library callers by clamping to the smallest finite
+/// quota (1%), rather than writing a line that starves the cgroup.
 #[test]
 fn quota_matrix_at_the_write_boundary() {
     let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
@@ -578,14 +577,15 @@ fn quota_matrix_at_the_write_boundary() {
     let max_file = child.join("cpu.max");
     fs::File::create(&max_file).unwrap();
 
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get() as u64)
-        .unwrap_or(1);
+    let cores = ananicy_platform::cgroup::manager::online_cpu_count();
 
     for (quota, expected) in [
-        // The runtime rejects 0 before it reaches this layer; here the manager
-        // must write the exact zero-bandwidth line the caller asked for.
-        (CpuQuota::Percentage(0), "0 100000\n".to_string()),
+        // The manager refuses to write a zero-bandwidth limit even when
+        // called directly; 0 is clamped to 1%.
+        (
+            CpuQuota::Percentage(0),
+            format!("{} 100000\n", 100_000 * cores / 100),
+        ),
         (
             CpuQuota::Percentage(100),
             format!("{} 100000\n", 100_000 * cores),
@@ -827,4 +827,199 @@ fn a_symlink_cannot_escape_the_delegated_subtree() {
         !foreign.join("x").exists(),
         "nothing may be created outside the delegated subtree"
     );
+}
+
+#[test]
+fn absolute_procfs_paths_may_contain_the_delegated_subgroup() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let manager = manager(ananicy_service, info.mount_point);
+    // The shipped unit puts our processes under .../delegated; that path is
+    // legitimate in /proc/<pid>/cgroup even though `delegated` is reserved for
+    // relative rule names. The nice -> cpu.weight mirror depends on this.
+    assert!(
+        manager
+            .resolve_process_path(std::path::Path::new(
+                "/system.slice/ananicy.service/delegated/x.scope"
+            ))
+            .is_ok()
+    );
+}
+
+#[test]
+fn reserved_cgroup_names_are_refused() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let manager = manager(ananicy_service, info.mount_point);
+    for name in [
+        "delegated",
+        ".control",
+        "cgroup.procs",
+        "cgroup.subtree_control",
+        "tasks",
+        "notify_on_release",
+        "a.scope/delegated",
+    ] {
+        assert!(
+            manager.ensure_child(name).is_err(),
+            "{name} is reserved and must not be a rule target"
+        );
+    }
+}
+
+/// A nested rule name used to create both levels in one `create_dir_all`,
+/// leaving `+cpu` unwritten on the intermediate cgroup. Everything below it
+/// then has no `cpu.max`/`cpu.weight`. The controller has to be enabled on
+/// each owned level *before* the next one is created.
+#[test]
+fn a_nested_name_enables_cpu_on_every_owned_level() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let manager = manager(ananicy_service.clone(), info.mount_point);
+    fs::write(ananicy_service.join("cgroup.subtree_control"), "").unwrap();
+    // A temp hierarchy has no kernel to create the pseudo-file. Seed the
+    // intermediate cgroup the way a previous rule would have left it, so the
+    // prefix walk has a control file to enable on at every level.
+    let parent = ananicy_service.join("parent.scope");
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(parent.join("cgroup.subtree_control"), "").unwrap();
+
+    let leaf = manager.ensure_child("parent.scope/child.scope").unwrap();
+    assert!(parent.is_dir());
+    assert_eq!(
+        fs::read_to_string(ananicy_service.join("cgroup.subtree_control")).unwrap(),
+        "+cpu\n",
+        "the root must hand cpu to the intermediate cgroup"
+    );
+    assert_eq!(
+        fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap(),
+        "+cpu\n",
+        "the intermediate cgroup must hand cpu to the leaf"
+    );
+    assert!(leaf.exists(), "the leaf was created");
+}
+
+#[test]
+fn a_nested_name_creates_missing_parent_and_tracks_both_dirs() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let manager = manager(ananicy_service.clone(), info.mount_point);
+    fs::write(ananicy_service.join("cgroup.subtree_control"), "").unwrap();
+
+    let parent = ananicy_service.join("outer.scope");
+    assert!(!parent.exists(), "parent must not be pre-created");
+
+    let (leaf, created) = manager
+        .ensure_child_tracking("outer.scope/inner.scope")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(ananicy_service.join("cgroup.subtree_control")).unwrap(),
+        "+cpu\n"
+    );
+    assert!(parent.is_dir());
+    assert!(leaf.is_dir());
+    assert_eq!(created, vec![parent, leaf]);
+}
+
+#[test]
+fn parse_online_cpus_handles_ranges_and_lists() {
+    use ananicy_platform::cgroup::manager::parse_online_cpus;
+    assert_eq!(parse_online_cpus("0-7\n"), Some(8));
+    assert_eq!(parse_online_cpus("0-3,6,8-9"), Some(7));
+    assert_eq!(parse_online_cpus("0"), Some(1));
+    assert_eq!(parse_online_cpus(""), None);
+    assert_eq!(parse_online_cpus("5-2"), None);
+    assert_eq!(parse_online_cpus("abc"), None);
+}
+
+#[test]
+fn cpu_quota_uses_injected_online_cpu_count() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let manager = manager(ananicy_service, info.mount_point).with_cpu_count(|| 12);
+    let child = manager.ensure_child("injected-cpus.scope").unwrap();
+    fs::File::create(child.join("cpu.max")).unwrap();
+    manager
+        .set_cpu_max(&child, CpuQuota::Percentage(50))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(child.join("cpu.max")).unwrap(),
+        "600000 100000\n"
+    );
+}
+
+#[test]
+fn foreign_cpu_weight_policy_controls_writes() {
+    use ananicy_core::config::ForeignCpuWeightPolicy;
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let foreign = info.mount_point.join("user.slice");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("cpu.weight"), "100\n").unwrap();
+    let mgr = manager(ananicy_service, info.mount_point);
+
+    assert!(matches!(
+        mgr.set_cpu_weight_with_policy(&foreign, 400, ForeignCpuWeightPolicy::Skip),
+        Err(CgroupError::Foreign)
+    ));
+    assert_eq!(
+        fs::read_to_string(foreign.join("cpu.weight")).unwrap(),
+        "100\n"
+    );
+
+    assert!(
+        mgr.set_cpu_weight_with_policy(&foreign, 250, ForeignCpuWeightPolicy::Warn)
+            .is_ok()
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("cpu.weight")).unwrap(),
+        "250\n"
+    );
+
+    assert!(
+        mgr.set_cpu_weight_with_policy(&foreign, 300, ForeignCpuWeightPolicy::Allow)
+            .is_ok()
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("cpu.weight")).unwrap(),
+        "300\n"
+    );
+}
+
+#[test]
+fn move_pid_refuses_protected_pids() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let mgr = manager(ananicy_service, info.mount_point);
+    let child = mgr.ensure_child("protected.scope").unwrap();
+    for pid in [0, 1, -5] {
+        assert!(matches!(
+            mgr.move_pid(pid, &child),
+            Err(CgroupError::ProtectedPid(_))
+        ));
+    }
+}
+
+#[test]
+fn strict_cgroup_events_parser_rejects_ambiguous_input() {
+    use ananicy_platform::cgroups::parse_cgroup_events_populated;
+    assert_eq!(
+        parse_cgroup_events_populated("populated 0\nfrozen 0\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_cgroup_events_populated("populated 1\nfrozen 0\n"),
+        Some(true)
+    );
+    assert_eq!(parse_cgroup_events_populated("frozen 0\n"), None);
+    assert_eq!(
+        parse_cgroup_events_populated("populated 0\npopulated 1\n"),
+        None
+    );
+    assert_eq!(parse_cgroup_events_populated("populated maybe\n"), None);
+    assert_eq!(parse_cgroup_events_populated("populated 0 extra\n"), None);
+}
+
+#[test]
+fn cgroup_name_escaping_and_bounds_are_enforced() {
+    use ananicy_platform::cgroup::manager::cg_needs_escape;
+    assert!(cg_needs_escape(""));
+    assert!(cg_needs_escape(" leading"));
+    assert!(cg_needs_escape("trailing "));
+    assert!(cg_needs_escape("bad\\slash"));
+    assert!(cg_needs_escape(&"a".repeat(256)));
+    assert!(!cg_needs_escape("valid-app.scope"));
 }

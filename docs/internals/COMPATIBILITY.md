@@ -33,7 +33,7 @@ To allow both implementations to coexist on the same system without colliding, `
 `ananicy-rs` uses a more structured subcommand model for its CLI arguments rather than positional strings:
 - Use `ananicy-rs start` instead of `ananicy-cpp start`.
 - Use `ananicy-rs dump <rules|types|cgroups|proc|autogroup>` instead of `ananicy-cpp dump <target>`.
-- `--manual-scanning` and `--manualscanning` both enable manual scanning, exactly as in `ananicy-cpp`.
+- Both spellings of `--manual-scanning` are accepted, but they now only lower the daemon's own nice value to 19. The `/proc` refresh runs unconditionally, unlike the flag-gated scan in `ananicy-cpp`.
 - `ananicy-rs` decides by itself whether to integrate with a service manager
   (journald logging plus `sd_notify`). `--systemd` forces that behaviour on and
   `--no-systemd` forces it off, so unit files and packaging do not need to pass
@@ -43,7 +43,7 @@ To allow both implementations to coexist on the same system without colliding, `
 ## 3. Reload Mechanism (`--reload`)
 
 - **ananicy-cpp:** Uses a cooperative polling mechanism via shared memory. When you trigger a reload, the daemon checks for the signal every second, which can cause a slight delay.
-- **ananicy-rs:** Uses an OS-level real-time signal (`SIGUSR1`). Configuration reloads happen **instantaneously**, independent of the main loop's scheduling. The rule, type and cgroup files are reloaded too — `ananicy-cpp` reloads only the configuration — with `check_freq` the one setting that still needs a restart (§5).
+- **ananicy-rs:** Uses the standard `SIGUSR1` signal (not a POSIX real-time signal). Configuration reloads happen **instantaneously**, independent of the main loop's scheduling. The rule, type and cgroup files are reloaded too — `ananicy-cpp` reloads only the configuration — including `check_freq` (§5).
 
 ## 4. Cgroup v2 Delegation and Ownership
 
@@ -60,9 +60,9 @@ To allow both implementations to coexist on the same system without colliding, `
 ## 5. Process and Rule Handling Improvements
 
 - **Rule Load Determinism:** If multiple rule files have the same name, `ananicy-cpp` relies on the OS filesystem iteration order (which is non-deterministic). `ananicy-rs` explicitly sorts files alphabetically before loading, guaranteeing deterministic rule application across different machines.
-- **Process ID (PID) Safety:** When moving processes into cgroups, `ananicy-rs` checks the process start time before and after the operation. This prevents accidentally moving an innocent process if the kernel has recycled the PID during the operation.
+- **Process ID (PID) Safety:** When moving processes into cgroups, `ananicy-rs` checks the process start time before and after the operation. Every event is also re-checked immediately before rule application, so a recycled PID is left untouched (events with no start time, such as BPF, are still tuned). Netlink dedup includes the start time, so a recycled PID with the same name is reported again.
 - **BPF to Netlink Fallback:** If `ananicy-rs` is compiled with eBPF support but the kernel restricts it or fails to load it at runtime, the daemon will gracefully degrade to the Netlink-based process monitor instead of crashing.
-- **Netlink Overrun Recovery:** If the Netlink listener is overwhelmed and drops events (`ENOBUFS`), `ananicy-cpp` will exit. `ananicy-rs` recovers automatically by falling back to a full `procfs` scan, waiting briefly, and reconnecting without terminating the daemon.
+- **Netlink Overrun Recovery:** If the Netlink listener is overwhelmed and drops events (`ENOBUFS`), `ananicy-cpp` reconnects; `ananicy-rs` likewise stays running, falls back to a rate-limited full `procfs` scan, waits briefly, and reconnects.
 - **Startup Cgroup Detection:** On systems where cgroup filesystems mount slightly after the daemon starts during early boot, `ananicy-cpp` may fail to detect cgroups. `ananicy-rs` implements a retry loop (up to ~10 seconds) to wait for cgroup mounts to become available before giving up.
 - **Resilient Priority Application:** If standard process priority adjustments (like `nice` values) are rejected by the kernel (e.g., due to Permission Denied), `ananicy-cpp` aborts applying the rule entirely. `ananicy-rs` will log the failure but continue executing, ensuring that the `cgroup_realtime_workaround` (if enabled in your config) is still applied.
 - **Realtime tasks and the `nice` mirror:** With `cgroup_realtime_workaround` on, the rule's `cgroup` attribute is skipped unconditionally for realtime tasks on cgroup v2; `CONFIG_RT_GROUP_SCHED=y` decides only whether the `cpu.max` diagnostic matters. The `nice` → `cpu.weight` mirror is also skipped for realtime tasks, independently of that option, because `cpu.weight` affects only fair-class tasks. Realtime status is re-read after `set_sched` succeeds and before the mirror and `cgroup` decisions, so a rule that itself makes a CFS task realtime skips both in the same event — an improvement over both upstream daemons' earlier sampling.
@@ -70,18 +70,18 @@ To allow both implementations to coexist on the same system without colliding, `
 - **NixOS wrapper executables:** A process whose name starts with `.` and ends with `-wrapped` (how NixOS names the real binary of a shell-script wrapper) is looked up without the leading `.` and the `-wrapped` suffix, so the rule written for the program inside the wrapper applies. `ananicy-cpp` matches the literal name and finds nothing.
 - **Strict Success Semantics:** When `log_applied_rule` is enabled, `ananicy-cpp` logs the rule application message *before* applying the rule attributes. If the application fails, a false positive success message remains in the log. `ananicy-rs` intentionally emits the message only after all enabled rule attributes complete successfully; partial, skipped, and failed applications are reported separately. Rust also keeps the opt-in applied-rule event independent of its separate debug rule-match event.
 - **Live Log-Level Reload:** `ananicy-rs` applies a reloaded `loglevel` to the active filter, while `ananicy-cpp` retains its original process-wide level. Because Rust uses `tracing`, its supported `critical` configuration value is an error-threshold alias rather than a distinct emitted severity; Rust also accepts case-insensitive names and the legacy `fatal` alias.
-- **Reload Scope:** `ananicy-rs` reloads global configuration values *and* the rule, type and cgroup files; `ananicy-cpp` reloads only the configuration. The rule set is rebuilt and swapped in atomically, so a process being matched during a reload is matched against one consistent set rather than a mixture. Cgroups named by newly added `.cgroups` entries are created, since a restart would have made them. In `ananicy-rs`, `check_freq` is captured by the manual scanner thread, so changing it still requires a restart; the other per-event apply flags and `log_applied_rule` are read from the current snapshot.
+- **Reload Scope:** `ananicy-rs` reloads global configuration values *and* the rule, type and cgroup files; `ananicy-cpp` reloads only the configuration. The rule set is rebuilt and swapped in atomically, so a process being matched during a reload is matched against one consistent set rather than a mixture. Cgroups named by newly added `.cgroups` entries are created, since a restart would have made them. All configuration values, including `check_freq`, are read from the current snapshot; `check_freq` is re-read on each tick of the always-on refresh, so reload takes effect without a restart.
 - **`CPUWeight`:** `ananicy-cpp` reads only `CPUQuota` from a `.cgroups` rule and says so; `ananicy-rs` also honours `CPUWeight`, which its configuration reference has documented all along.
-- **`apply_cpu_weight_from_nice`:** the only key in `ananicy.conf` with no counterpart in `ananicy-cpp`. It gates the `nice` → `cpu.weight` mirror described in §4, and defaults to the behaviour the daemon had before it existed, so a configuration carried over from `ananicy-cpp` needs nothing added or removed.
+- **`apply_cpu_weight_from_nice` and `foreign_cgroup_cpu_weight_policy`:** `ananicy.conf` keys with no counterpart in `ananicy-cpp`. `apply_cpu_weight_from_nice` gates the `nice` → `cpu.weight` mirror described in §4 (on by default). `foreign_cgroup_cpu_weight_policy` (`allow` | `warn` | `skip`, default `warn`) controls whether that mirror writes outside the delegated subtree; `allow` works because root has permission, **not** because systemd stays out of the way — systemd may still overwrite foreign `cpu.weight` on unit reload or property updates unless the cgroup is unmanaged. Rule-driven `.cgroups` weight writes are always Owned-only.
 - **`check_disks_schedulers`:** `ananicy-cpp` has no start-up check for block devices on a scheduler that cannot honour `ioclass`/`ionice`, although the key is in its own `test-readfile.txt` fixture. Restored from the original Ananicy, where it shipped enabled; read-only, defaults to on. It accepts `mq-deadline`, which the kernel does honour and the original's CFQ/BFQ note predates, so it stays quiet on the NVMe machines that make up most of what it sees; the note in `docs/CONFIGURATION.md` that has always said CFQ/BFQ was corrected with it.
 - **`--benchmark-count`:** `ananicy-cpp` compares the count in its main loop, so it keeps running for a whole `check_freq` interval (a minute by default) after reaching it. `ananicy-rs` stops as soon as the worker reaches it, which is a few milliseconds later.
 - **An unknown action:** `ananicy-cpp` logs `Unknown action requested` and then starts the daemon anyway. `ananicy-rs` exits 1.
 - **Exit codes for a misused `dump`:** `ananicy-cpp` exits 1 for a missing or unknown sub-action; `ananicy-rs` exits 2, the code it uses for every usage error. `--reload` exits 1 in both.
 - **`--force-remove-semaphore` on a name that is not there:** `ananicy-cpp` prints the errno and exits 1 for any `shm_unlink(3)` that does not succeed (`main.cpp:115-119`), which includes the `ENOENT` of a name that was never created. `ananicy-rs` exits 0: the status answers "is a stale object still there?", and a name that is not there is the answer "no". A name that cannot be *unlinked* still exits 1, as it does in the reference.
-- **`--force-remove-semaphore` on a running daemon's object:** `ananicy-cpp` unlinks whatever carries the name, which unaddresses a daemon that is still running — the next start creates a second object and two daemons then tune the same machine. `ananicy-rs` reads the pid out of the object first and refuses when that pid is still an `ananicy-rs`, naming it and telling the operator to stop it. The object outlives a crash but not a clean exit, so a pid that is gone — or recycled by an unrelated process — is still treated as stale and removed.
+- **`--force-remove-semaphore` on a running daemon's object:** `ananicy-cpp` unlinks whatever carries the name, which unaddresses a daemon that is still running — the next start creates a second object and two daemons then tune the same machine. `ananicy-rs` takes a nonblocking exclusive `flock` on the object and refuses when the lock is held, naming the PID stored in it. An unlocked object is treated as stale and unlinked regardless of the PID it contains, so a squatted object no longer blocks startup. The object outlives a crash but not a clean exit.
 - **The cpuset CPU bound:** a rule's `cpuset` is validated against at least 1024 CPUs, so a CPU index above the configured count is accepted as long as it is below 1024. `ananicy-cpp` validates against the configured count alone (`sysconf(_SC_NPROCESSORS_CONF)`), which is also what it parses a cpuset with.
-- **`CPUQuota` arithmetic:** both compute the quota as a period times the number of CPUs times the percentage. `ananicy-cpp` uses the total number of logical CPUs, `ananicy-rs` the number the kernel says this process may run on at once, which is smaller under a cgroup CPU limit. The packaged unit sets no CPU limit, so the two agree there.
-- **Netlink receive buffer:** `ananicy-rs` asks for 8 MiB and falls back silently if the kernel refuses, and it drains the socket through `epoll` with a 100 ms tick where `ananicy-cpp` uses a 500 ms `SO_RCVTIMEO`. Fewer overruns, at the cost of a slightly more active loop. After a reconnect the reference keeps its "same pid as last time" filter, this daemon starts over, so one process can be reported twice.
+- **`CPUQuota` arithmetic:** both compute the quota as a period times the number of online CPUs times the percentage (`ananicy-rs` parses `/sys/devices/system/cpu/online` with a `sysconf(_SC_NPROCESSORS_ONLN)` fallback rather than affinity/quota-limited `available_parallelism()`).
+- **Netlink receive buffer:** `ananicy-rs` asks for 8 MiB and logs a warning if the kernel refuses, and it drains the socket through `epoll` with a 100 ms tick where `ananicy-cpp` uses a 500 ms `SO_RCVTIMEO`. Fewer overruns, at the cost of a slightly more active loop. After a reconnect the reference keeps its "same pid as last time" filter, this daemon starts over, so one process can be reported twice.
 - **The `Fork` event is not read from `/proc`:** for the ordinary way a program starts, the proc connector delivers `FORK(p)`, `EXEC(p)` and `COMM(p)` for the same pid, and this daemon now reads `/proc` for the last two only. At `FORK` time the child has not run `execve(2)`, so its `mm` is still a copy of the parent's and `/proc/<child>/cmdline` is the parent's own — the read cannot return the child's name. It used to be made anyway, so a normal program start cost three of them, at roughly 10 us each, for the one that mattered. The observable consequence is narrow: **a process that forks and never execs — a shell subshell, a background job — is no longer reported to the rule engine at all**, where before it was reported under its parent's name. Its tuning is unchanged, because `fork(2)` copies nice, latency_nice, `sched`/`rtprio`, ioclass/ionice, `oom_score_adj`, cgroup membership and affinity from parent to child, so re-applying the parent's rule to it was writing the values it already had. What is gone is the redundant re-application, not an effect. The `Exec` that follows a `Fork` is still read, and `COMM` is still read, because a process can rename itself without execing; the deduplication that drops the `COMM`-after-`EXEC` repeat is unchanged.
 - **`dump proc`:** the entries carry one field the reference does not have, `rule`, naming the rule that matched the process. An entry whose policy could not be read says `sched: "unknown"` where the reference reports the zeroed `normal`.
 - **`debug cgroups`:** reads the process' cgroup from `/proc/<pid>/cgroup` in both. With systemd support compiled in, `ananicy-cpp` asks `sd_pid_get_cgroup` instead, which answers the same thing except inside a cgroup namespace.
@@ -177,7 +177,9 @@ divergence goes.
   `test_errno` returns -1 and its callers test `if (!set_X(…))`, which is false for -1, so a
   refused `sched_setscheduler` is indistinguishable from success and the remaining attributes
   are applied silently. This daemon applies the rest too, and reports the outcome: a total
-  failure logs at `error`, a partial one at `warn`. `sched_setscheduler(SCHED_FIFO, 0)` and
+  failure logs at `error`, a partial one at `warn`, and a rule whose only outcome was a declared
+   skip (such as `sched: deadline`) is a debug-level no-op. When several attributes fail, the
+   most significant error is reported rather than the first. `sched_setscheduler(SCHED_FIFO, 0)` and
   `(SCHED_FIFO, 200)` both return `EINVAL`, so this was reachable with an ordinary rule — one
   that also named an `ionice` the kernel would have accepted.
 - **The initial full `/proc` scan runs at a different point.** `ananicy-cpp` scans and *then*
@@ -361,7 +363,7 @@ indistinguishable from never having looked: this table is the evidence of covera
 | --- | --- | --- | --- |
   | `--verbose` | one step more verbose, clamped at `trace` | same | the debug-verbosity log line still differs, see §5.2 |
   | `--force-remove-semaphore` on a name that cannot be unlinked | exit 1 + message | exit 1 + message | the name that is not there, and the name a running daemon still holds, diverge — see §5 |
-  | IPC object permissions | 0600 | 0600 |
+  | IPC object permissions | 0644 (reference) | 0600 |
   | Benchmark spin | `sleep` then break | same |
   | Bare invocation | help, exit 0 | help, exit 0 |
   | stdout: version banner | yes | yes |
@@ -378,7 +380,7 @@ indistinguishable from never having looked: this table is the evidence of covera
   | Type inheritance | single merge | single merge | but see §5.1 |
   | Rule search order | name → type → cgroup | same |
   | `cgroup_rules` module | — | deleted (dead code) |
-  | `CPUQuota` write order | quota then period | same |
+  | `CPUQuota` write order | quota then period | period then quota; on `EINVAL`, intended quota then period (never `-1`) |
   | `CPUQuota` source | same | same |
   | Realtime detection | `sched_getattr.sched_priority > 0` | same |
   | Unknown `ioclass` | logged, rule continues | `Skipped`, rule continues |
@@ -402,13 +404,13 @@ indistinguishable from never having looked: this table is the evidence of covera
   | `cgroup.subtree_control` | `+cpu` | `+cpu` |
   | `cgroup.procs` vs `tasks` | correct per version | same |
   | Realtime cgroup target | hierarchy root | root move intentionally absent; rule cgroup skipped for realtime tasks |
-  | Kernel-thread detection | computed, unused | absent |
+  | Kernel-thread detection | computed, unused | absent (`dump proc` includes kernel threads) |
   | No cgroup hierarchy | starts anyway | starts anyway | — |
   | Panic backtrace | custom handler | panic hook |
   | Fuzz targets | 3 | 3 |
   | `sd_notify(Ready)` | subprocess | crate |
   | BPF test coverage | none | none |
-  | `netlink` `SO_RCVBUF` | default | default |
+  | `netlink` `SO_RCVBUF` | default | 8 MiB requested, WARN on refusal |
   | `monitor::restore_x3d` tested | n/a | no |
   | Netlink ENOBUFS recovery | n/a | untested |
   | `panic = "abort"` profile | — | release only |

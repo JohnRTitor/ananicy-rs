@@ -312,6 +312,20 @@ macro_rules! name_accessor {
     };
 }
 
+/// Maximum length of a single cgroup path component (`NAME_MAX` on Linux).
+pub const MAX_CGROUP_COMPONENT_LEN: usize = 255;
+/// Maximum total length of a cgroup path (`PATH_MAX` on Linux).
+pub const MAX_CGROUP_PATH_LEN: usize = 4096;
+
+/// Whether a cgroup name obeys the Linux component and total path length bounds.
+pub fn cgroup_name_within_bounds(name: &str) -> bool {
+    let relative = name.strip_prefix('/').unwrap_or(name);
+    relative.len() <= MAX_CGROUP_PATH_LEN
+        && relative
+            .split('/')
+            .all(|part| part.len() <= MAX_CGROUP_COMPONENT_LEN)
+}
+
 impl Rule {
     /// Reads the attributes out of one parsed JSON object.
     ///
@@ -328,10 +342,39 @@ impl Rule {
                 Some(_) => NameAttribute::unusable(),
             }
         };
-        let number = |key: &str| -> Attribute<i32> {
+        let bounded_number = |key: &str, min: i32, max: i32| -> Attribute<i32> {
             match value.get(key) {
                 None => None,
-                Some(Value::Number(number)) => Some(number.as_i64().map(|n| n as i32)),
+                Some(Value::Number(number)) => {
+                    match number.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                        Some(v) if (min..=max).contains(&v) => Some(Some(v)),
+                        _ => {
+                            warn!(
+                                "Rule attribute '{}' value {} is outside valid range {}..={}; ignoring this attribute",
+                                key, number, min, max
+                            );
+                            Some(None)
+                        }
+                    }
+                }
+                Some(_) => Some(None),
+            }
+        };
+        let bounded_u32 = |key: &str, min: u32, max: u32| -> Attribute<u32> {
+            match value.get(key) {
+                None => None,
+                Some(Value::Number(number)) => {
+                    match number.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(v) if (min..=max).contains(&v) => Some(Some(v)),
+                        _ => {
+                            warn!(
+                                "Rule attribute '{}' value {} is outside valid range {}..={}; ignoring this attribute",
+                                key, number, min, max
+                            );
+                            Some(None)
+                        }
+                    }
+                }
                 Some(_) => Some(None),
             }
         };
@@ -372,18 +415,27 @@ impl Rule {
                 .get("type")
                 .and_then(Value::as_str)
                 .map_or_else(TypeNameId::default, TypeNameId::intern),
-            nice: number("nice"),
-            latency_nice: number("latency_nice"),
+            nice: bounded_number("nice", -20, 19),
+            latency_nice: bounded_number("latency_nice", -20, 19),
             ioclass: string("ioclass"),
-            ionice: number("ionice"),
+            ionice: bounded_number("ionice", 0, 7),
             sched: string("sched"),
-            rtprio: match value.get("rtprio") {
-                None => None,
-                Some(Value::Number(number)) => Some(number.as_u64().map(|n| n as u32)),
-                Some(_) => Some(None),
+            rtprio: bounded_u32("rtprio", 1, 99),
+            oom_score_adj: bounded_number("oom_score_adj", -1000, 1000),
+            cgroup: match value.get("cgroup") {
+                None => NameAttribute::absent(),
+                Some(Value::String(text)) if cgroup_name_within_bounds(text) => {
+                    NameAttribute::intern(text)
+                }
+                Some(Value::String(text)) => {
+                    warn!(
+                        "Rule attribute 'cgroup' exceeds length bounds (max {MAX_CGROUP_COMPONENT_LEN}/component, {MAX_CGROUP_PATH_LEN}/path): {} bytes; ignoring this attribute",
+                        text.len()
+                    );
+                    NameAttribute::unusable()
+                }
+                Some(_) => NameAttribute::unusable(),
             },
-            oom_score_adj: number("oom_score_adj"),
-            cgroup: string("cgroup"),
             cpuset: string("cpuset"),
             extras,
         }
@@ -548,7 +600,10 @@ impl Rule {
     /// two knobs are the same idea at different timescales, and a rule author
     /// who set one almost always means the other.
     pub fn effective_latency_nice(&self) -> Option<i32> {
-        self.latency_nice.flatten().or_else(|| self.nice.flatten())
+        match self.latency_nice {
+            Some(value) => value,
+            None => self.nice.flatten(),
+        }
     }
 }
 
@@ -1135,6 +1190,13 @@ impl Rules {
                     self.types.insert(key, Arc::new(value));
                     true
                 } else if let Some(cgroup_name) = value.get("cgroup").and_then(|v| v.as_str()) {
+                    if !cgroup_name_within_bounds(cgroup_name) {
+                        warn!(
+                            "Cgroup rule name exceeds length bounds (max {MAX_CGROUP_COMPONENT_LEN}/component, {MAX_CGROUP_PATH_LEN}/path): {} bytes; skipping rule",
+                            cgroup_name.len()
+                        );
+                        return false;
+                    }
                     let key = CgroupName(cgroup_name.into());
                     Self::note_redefinition(
                         self.cgroups.contains_key(&key),

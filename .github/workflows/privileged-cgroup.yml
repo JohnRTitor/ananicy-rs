@@ -1,0 +1,30 @@
+name: Privileged cgroup v2 tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privileged-cgroup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run privileged cgroup v2 and netlink checks
+        run: |
+          sudo systemd-run --wait --pipe \
+            -p Delegate=yes \
+            -p DelegateSubgroup=delegated \
+            -p WorkingDirectory="$PWD" \
+            -E PATH="$PATH" \
+            -E CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            -E RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            sh -ec '
+              cargo test --locked -p ananicy-platform --test cgroup_manager --test cgroup_lifecycle -- --nocapture
+              cargo test --locked -p ananicy-platform --lib netlink::tests::fork_exec_event_reaches_worker_when_privileged -- --nocapture
+            '

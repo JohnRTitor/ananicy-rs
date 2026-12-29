@@ -148,7 +148,6 @@ impl Reload {
 /// waiting, so the caller is expected to refuse to start.
 pub(crate) fn install(
     reload: Reload,
-    is_systemd: bool,
     shutdown_flag: Arc<AtomicBool>,
     tx: Sender<Process>,
 ) -> std::io::Result<()> {
@@ -162,22 +161,23 @@ pub(crate) fn install(
         for sig in signals.forever() {
             match sig {
                 signal_hook::consts::SIGUSR1 => {
+                    // Benchmark mode and failure paths set the flag without
+                    // stopping this thread. A reload racing the shutdown
+                    // reconciliation would add or remove cgroups underneath it.
+                    if shutdown_flag.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     reload.apply();
                 }
                 signal_hook::consts::SIGINT | signal_hook::consts::SIGTERM => {
                     info!("Received termination signal. Shutting down...");
                     shutdown_flag.store(true, Ordering::SeqCst);
-                    // Clean up before the channel closes or the process exits,
-                    // while the manager still knows which cgroups this run
-                    // created. This is bounded and never exits the process:
-                    // one cgroup failing to be removed must not skip the X3D
-                    // restore or the STOPPING notification below.
-                    crate::runtime::cleanup_cgroups_on_shutdown();
+                    // Only stop the event source here. Cgroup cleanup, the
+                    // STOPPING notification and the X3D restore run in the
+                    // monitor's shutdown path *after* the worker has been
+                    // joined, so no queued event can migrate a PID into a
+                    // cgroup we are about to remove.
                     drop(tx);
-                    #[cfg(feature = "systemd")]
-                    if is_systemd {
-                        let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
-                    }
                     break;
                 }
                 _ => {}
@@ -236,7 +236,7 @@ mod reload_wiring_tests {
     // Other tests in this binary also swap `tracing` subscribers and reload
     // log levels. `with_default` is thread-local, but a config reload still
     // modifies the shared reload layer, so serialize these scenarios.
-    static LOG_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_CGROUP_STATE_LOCK as LOG_LOCK;
 
     #[test]
     fn a_reload_reaches_both_platform_callers_and_rule_load_false_skips_them() {
@@ -256,6 +256,11 @@ mod reload_wiring_tests {
             "{\"name\":\"reload-wiring-probe\",\"nice\":1}\n",
         )
         .expect("a rule file");
+        fs::write(
+            rules_dir.join("probe.cgroups"),
+            "{\"cgroup\":\"reload-active.scope\",\"CPUQuota\":50}\n",
+        )
+        .expect("a cgroup rule file");
 
         let config = Arc::new(Config::new(ConfigSnapshot::default()));
         let rules = SharedRules::new(Rules::new(config.clone()));
@@ -293,6 +298,11 @@ mod reload_wiring_tests {
                 crate::runtime::reconcile_calls(),
                 reconcile_before + 1,
                 "the reload must call the cgroup reconciliation path with the new rules"
+            );
+            assert_eq!(
+                crate::runtime::last_reconcile_names(),
+                vec!["reload-active.scope".to_string()],
+                "reconcile_cgroups must receive the newly installed active cgroup rule names"
             );
             assert!(
                 rules.get().get_rule("reload-wiring-probe").is_some(),

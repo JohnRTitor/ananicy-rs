@@ -30,6 +30,37 @@ fn successful_application_logs_when_enabled() {
 }
 
 #[test]
+fn a_sole_skipped_attribute_is_not_an_error() {
+    let config = ConfigSnapshot {
+        loglevel: LogLevel::Debug,
+        log_applied_rule: true,
+        ..ConfigSnapshot::default()
+    };
+    let run = run_worker(
+        config,
+        r#"{"name":"worker-test","sched":"deadline"}"#,
+        FakePlatform::new().failing("set_sched", PlatformError::Skipped("deadline".to_string())),
+    );
+
+    assert!(
+        !run.events.contains(Level::WARN, "partially failed"),
+        "a declared skip is not a failure: {:?}",
+        run.events.all()
+    );
+    assert!(
+        !run.events.contains(Level::ERROR, "Failed to apply rule"),
+        "a declared skip must not be logged as an error: {:?}",
+        run.events.all()
+    );
+    assert!(
+        run.events
+            .contains(Level::DEBUG, "only applicable attribute was skipped"),
+        "the skip must still be visible at debug: {:?}",
+        run.events.all()
+    );
+}
+
+#[test]
 fn missing_optional_cpu_weight_does_not_hide_successful_nice() {
     // The cgroup-v2 cpu.weight mirroring is a best-effort extra: if the kernel
     // refuses it, the successful `nice` must still be reported as a success.

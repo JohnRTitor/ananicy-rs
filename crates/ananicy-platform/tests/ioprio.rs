@@ -6,12 +6,21 @@
 //! found, because the test binary is one process shared by all its threads.
 
 use {
-    ananicy_platform::{
-        abi::ioprio::{IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_WHO_PROCESS, ioprio_get},
-        priority::set_io_priority,
+    ananicy_core::worker::PlatformError,
+    ananicy_platform::abi::ioprio::{
+        IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_WHO_PROCESS, ioprio_get,
     },
-    std::process,
+    std::{
+        fs, process,
+        sync::{Arc, Barrier},
+        thread,
+    },
 };
+
+/// These tests drive the calling thread only, so the TID list is that pid.
+fn set_io_priority(pid: i32, class: &str, value: i32) -> Result<(), PlatformError> {
+    ananicy_platform::priority::set_io_priority(pid, &[pid], class, value)
+}
 
 static IOPRIO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -29,6 +38,53 @@ fn class_and_data(value: i32) -> (i32, i32) {
 
 fn current() -> i32 {
     ioprio_get(IOPRIO_WHO_PROCESS, self_pid()).expect("a live process has an ioprio")
+}
+
+/// I/O priority is per task, so a rule must reach worker threads as well as
+/// the thread-group leader. This is the ioprio counterpart of the sched test.
+#[test]
+fn a_priority_reaches_every_thread_of_the_process() {
+    let _guard = ioprio_lock();
+    if !require_ioprio_support() {
+        return;
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let worker_barrier = Arc::clone(&barrier);
+    let worker = thread::spawn(move || {
+        worker_barrier.wait();
+        thread::park();
+    });
+    barrier.wait();
+
+    let tids: Vec<i32> = fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+        .collect();
+    assert!(tids.len() > 1, "the spawned worker thread must be visible");
+
+    assert!(ananicy_platform::priority::set_io_priority(self_pid(), &tids, "idle", 0).is_ok());
+    for tid in &tids {
+        let observed = ioprio_get(IOPRIO_WHO_PROCESS, *tid)
+            .unwrap_or_else(|e| panic!("tid {tid} has no ioprio: {e}"));
+        assert_eq!(
+            observed >> 13,
+            IOPRIO_CLASS_IDLE,
+            "thread {tid} kept its old I/O class"
+        );
+    }
+
+    // Leave the shared test process in a known state.
+    for tid in &tids {
+        let _ = ananicy_platform::abi::ioprio::ioprio_set(
+            IOPRIO_WHO_PROCESS,
+            *tid,
+            ananicy_platform::abi::ioprio::ioprio_prio_value(IOPRIO_CLASS_BE, 4),
+        );
+    }
+    worker.thread().unpark();
+    let _ = worker.join();
 }
 
 /// The kernel may not implement `ioprio_set` at all (an unsupported filesystem

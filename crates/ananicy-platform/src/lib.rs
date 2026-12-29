@@ -140,8 +140,14 @@ impl PlatformActions for LinuxPlatform {
         priority::set_sched(pid, tids, sched, rtprio)
     }
 
-    fn set_io_priority(&self, pid: i32, ioclass: &str, ionice: i32) -> Result<(), PlatformError> {
-        priority::set_io_priority(pid, ioclass, ionice)
+    fn set_io_priority(
+        &self,
+        pid: i32,
+        tids: &[i32],
+        ioclass: &str,
+        ionice: i32,
+    ) -> Result<(), PlatformError> {
+        priority::set_io_priority(pid, tids, ioclass, ionice)
     }
 
     fn set_oom_score_adj(&self, pid: i32, oom_score_adj: i32) -> Result<(), PlatformError> {
@@ -149,17 +155,23 @@ impl PlatformActions for LinuxPlatform {
     }
 
     fn add_pid_to_cgroup(&self, pid: i32, cgroup: &str) -> Result<(), PlatformError> {
-        cgroups::add_pid_to_cgroup(pid, cgroup)
+        let current = self.process_cgroup(pid);
+        cgroups::add_pid_to_cgroup_with_current(pid, cgroup, current.as_ref())
     }
 
-    fn set_cpu_weight(&self, pid: i32, weight: u32) -> Result<(), PlatformError> {
+    fn set_cpu_weight(
+        &self,
+        pid: i32,
+        weight: u32,
+        policy: ananicy_core::config::ForeignCpuWeightPolicy,
+    ) -> Result<(), PlatformError> {
         let identity = self.process_cgroup(pid).ok_or(PlatformError::NotFound)?;
         let path_str = identity
             .path
             .as_path()
             .to_str()
             .ok_or(PlatformError::NotFound)?;
-        cgroups::set_cpu_weight_for_cgroup(path_str, weight)
+        cgroups::set_cpu_weight_for_cgroup_with_policy(path_str, weight, policy)
     }
 
     fn set_affinity(&self, pid: i32, tids: &[i32], cpuset: &CpuSet) -> Result<(), PlatformError> {

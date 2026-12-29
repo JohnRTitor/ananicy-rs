@@ -16,8 +16,8 @@ Three things, all of them optional:
 1. **A journald destination.** When we are confident a service manager started
    us, we log over the journald *native* protocol so entries carry structured
    fields instead of being plain stderr text.
-2. **Status notifications.** We send `READY=1` after the worker is up and
-   `STOPPING=1` on `SIGTERM`.
+2. **Status notifications.** We send `READY=1` after the event source is live and
+   `STOPPING=1` on `SIGTERM` after the worker has been joined (also on early-exit failure paths).
 3. **A delegated cgroup subtree.** A unit with `Delegate=yes` delegates the
    subtree *above* the unit's own cgroup, which is what lets us create cgroups and
    write `cpu.max`/`cpu.weight`. This is the only thing we *need* systemd for — and
@@ -38,7 +38,7 @@ host runs systemd.
 
 | Variable | Since | Why we read it |
 |----------|-------|----------------|
-| `$INVOCATION_ID` | 232 | Our primary signal. Set for every process of an active unit, for all unit types and all `Type=` values, so it covers the plain `Type=simple` unit we ship |
+| `$INVOCATION_ID` | 232 | Our primary signal. Set for every process of an active unit, for all unit types and all `Type=` values, so it covers the `Type=notify` unit we ship |
 | `$NOTIFY_SOCKET` | 229 | Secondary. Only set when `NotifyAccess=` ≠ `none`. The shipped unit sets `NotifyAccess=main`, so it *is* set for our own unit; it is checked only after `$INVOCATION_ID`, so this is a fallback for `Type=notify` units and for systemd 229–231 |
 | `$JOURNAL_STREAM` | 231 | Weakest. Set when our stdio is wired to the journal, which is the precondition for the native protocol we want |
 
@@ -86,7 +86,7 @@ give explicit control.
 | Enabled | Disabled |
 |---------|----------|
 | `tracing-journald` layer, so log entries get structured fields; silently falls back to stderr if the journal socket is unreachable | `fmt` layer on stderr |
-| `READY=1` sent after cgroup creation and worker start-up | — |
+| `READY=1` sent after cgroup creation, worker start-up and event-source startup; STOPPING=1 after the worker is joined | — |
 | `STOPPING=1` sent on `SIGINT`/`SIGTERM` | — |
 | The "daemon mode not implemented" warning is suppressed, since foreground service runs are expected | The warning appears for `--daemon` |
 
@@ -114,12 +114,13 @@ exists for us rather than for systemd, so this is the reasoning:
 |---------|-------|-----------------|
 | `Delegate` | `yes` | Delegates the subtree *above* this unit's cgroup, which is what lets us create cgroups and write `cpu.max`/`cpu.weight`. Scoped to the unit — it says nothing about `user.slice` or session scopes. The consequence for `cpu` is in the delegation section below |
 | `DelegateSubgroup` | `delegated` | Starts this process in a sub-cgroup of the unit, which leaves the unit's own cgroup with no processes in it — the precondition for enabling `cpu` there. Without it every cgroup we create has no `cpu.max` and no `cpu.weight`. Takes a cgroup name, not a boolean. See the delegation section below |
-| `NotifyAccess` | `main` | Without it the unit is `Type=simple`, whose default `NotifyAccess=` is `none`, and the manager discards every `sd_notify` we send. With it, `READY=1` and `STOPPING=1` reach the manager. It changes no lifecycle semantics — the unit stays `Type=simple` — it only stops the messages being dropped |
+| `Type` | `notify` | `READY=1` is sent only once the event source is live, so dependents do not start before rules can be applied. Requires the `systemd` cargo feature; a custom build without it must use a `Type=simple` unit instead |
+| `NotifyAccess` | `main` | The default for `Type=notify` is `main`, but it is set explicitly so the intent is clear: it authorises the `READY=1` and `STOPPING=1` messages from the main process |
 | `ReadWritePaths` | `/sys/bus/platform/drivers/amd_x3d_vcache` | `ProtectKernelTunables=yes` mounts `/sys` read-only, which includes the AMD X3D driver's `amd_x3d_mode`, so `x3d_mode` could not be applied. systemd applies `ReadWritePaths` before the read-only remount and `MS_RDONLY` is per-mount, so the subdirectory bind survives. Harmless where the driver is absent |
 | `ProtectControlGroups` | `no` | With `yes` the cgroup hierarchies are mounted read-only, which would disable cgroup management entirely |
 | `ProtectProc` | `default` | `default` means *no* restrictions. `invisible` would hide other users' processes, and we exist to tune them |
 | `PrivateUsers` | `no` | User-namespace remapping would make other processes appear as `nobody`/`overflowuid` and break our `/proc` ownership checks |
-| `PrivateNetwork` | `no` | The netlink process connector is per network namespace; in a private one it would only report our own processes. The eBPF backend and `--manual-scanning` are alternatives, but the default netlink backend is not |
+| `PrivateNetwork` | `no` | The netlink process connector is per network namespace; in a private one it would only report our own processes. The eBPF backend, or the always-on `/proc` refresh, are alternatives, but the default netlink backend is not |
 | `ProcSubset` | `pid` | Drops `/proc` files unrelated to processes, e.g. `/proc/sys`. We read per-PID files, and detect `latency_nice` support with `sched_setattr(2)` on our own thread, not through `/proc/sys` |
 | `RestrictAddressFamilies` | `AF_UNIX`, `AF_NETLINK` | Journal socket and process connector, nothing else |
 | `RestrictNamespaces` | `cgroup` | We never create a cgroup namespace; `Delegate=yes` does not require one, since managing cgroups is `mkdir` plus file writes |
@@ -219,7 +220,7 @@ the reload happens in the running process without dropping events.
 | `loglevel`, `log_applied_rule`, the per-event `apply_*` flags | Reload |
 | `ananicy.conf` values that are re-read | Reload |
 | `.rules`, `.types`, `.cgroups` | Reload |
-| `check_freq` | Restart — captured when the manual scanner starts |
+| `check_freq` | Reload — re-read by the always-on periodic refresh on each tick |
 
 A reload that fails to parse keeps the previous configuration and logs the
 error; the daemon does not silently fall back to defaults. The rules are reloaded
@@ -232,9 +233,10 @@ loaded stay in force and the reload says so.
 Three things about what a reload can and cannot reach:
 
 * **It applies to processes as they are seen.** A process already tuned keeps the
-  values it was given until the next time it produces an event, which for an
-  event-driven backend means the next exec. Nothing is re-tuned retroactively,
-  because the daemon is not keeping a list of what it has already done.
+  values it was given until the next event or the next tick of the always-on
+  periodic refresh. That refresh re-resolves rules against live processes every
+  `check_freq` seconds, so a process whose name or rule changed is re-tuned
+  without a new event. The daemon still keeps no list of what it has tuned.
 * **It creates cgroups for newly added `.cgroups` entries.** A rule naming a
   cgroup that does not exist yet has no directory until one is made, and a restart
   would have made it, so a reload does too. Settings are applied whether or not
@@ -333,8 +335,8 @@ drives the decision — the ambient environment is neutralised so the suite does
 depend on the developer's init system.
 
 Not covered automatically: a root (system) service instance and our packaged unit
-need root and a real `systemctl`; `Type=notify` is not what we ship; hosts older
-than systemd 232 rely on the documented `--systemd` override.
+need root and a real `systemctl`, including the `Type=notify` READY/STOPPING
+handshake; hosts older than systemd 232 rely on the documented `--systemd` override.
 
 ## Upstream references
 

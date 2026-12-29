@@ -14,7 +14,7 @@ The format is `key=value`, one per line.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `check_freq` | `60` | Full process scan interval in seconds (used during manual scanning); must be at least 1 |
+| `check_freq` | `60` | Full process scan interval in seconds for the always-on periodic refresh; must be at least 1. Takes effect on `--reload` |
 | `check_disks_schedulers` | `true` | Report the block devices whose I/O scheduler will not honour `ioclass` and `ionice` |
 | `apply_nice` | `true` | Apply nice values from rules |
 | `apply_sched` | `true` | Apply scheduling policy from rules |
@@ -25,6 +25,7 @@ The format is `key=value`, one per line.
 | `apply_cpuset` | `true` | Apply CPU affinity (cpuset) from rules |
 | `apply_cgroup` | `true` | Apply cgroup membership from rules |
 | `apply_cpu_weight_from_nice` | `true` | On cgroup v2, mirror an applied `nice` value into the `cpu.weight` of the cgroup the process already belongs to. See [the mirror](#the-nice--cpuweight-mirror) |
+| `foreign_cgroup_cpu_weight_policy` | `warn` | Policy when the nice → `cpu.weight` mirror targets a cgroup outside the delegated v2 subtree: `allow`, `warn`, or `skip`. Takes effect on `--reload`. `allow` only avoids interference on devices/cgroups not actively managed by systemd — root can write foreign `cpu.weight`, but systemd may overwrite it on reload or property updates |
 | `cgroup_load` | `true` | Load cgroup definitions (`.cgroups` files) |
 | `type_load` | `true` | Load type definitions (`.types` files) |
 | `rule_load` | `true` | Load rule definitions (`.rules` files) |
@@ -254,9 +255,10 @@ Example:
 ```
 
 An attribute whose value is not a number is ignored, so a malformed rule configures nothing rather
-than an arbitrary amount. `CPUQuota: 0` is ignored with a warning: a zero quota would give the
-cgroup no CPU time at all, so the kernel's unlimited default stays in place and the control file
-is not written. A quota above 100% is clamped to 100% with a warning. Values above `u32::MAX` for
+than an arbitrary amount. `CPUQuota: 0` and `CPUWeight: 0` are both ignored with a warning: a zero
+quota would give the cgroup no CPU time at all, and a zero weight clamps to 1 — about 1% of the
+default — neither of which is what an operator means by "unset". The kernel defaults stay in place
+and the control files are not written. A quota above 100% is clamped to 100% with a warning. Values above `u32::MAX` for
 `CPUQuota` or `CPUWeight` are ignored with a warning rather than truncated modulo 2³². Values
 that do fit in a `u32` are clamped to the range the kernel accepts — `CPUQuota` to 1–100% and
 `CPUWeight` to 1–10000 on cgroup v2 (`cpu.shares` is scaled from the weight on v1).

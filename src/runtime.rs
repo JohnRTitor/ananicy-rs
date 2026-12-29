@@ -119,16 +119,15 @@ pub(crate) fn run(
                  almost always a thread limit: check the process thread count \
                  against threads-max, and any pids.max on the daemon's cgroup."
             );
+            crate::monitor::restore_x3d(saved_x3d_mode, "on startup failure");
+            cleanup_on_failure(is_systemd);
+            crate::ipc::unlink_singleton();
             exit(1);
         }
     };
 
-    #[cfg(feature = "systemd")]
-    if is_systemd {
-        info!("Notifying systemd of readiness...");
-        let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
-    }
-
+    // READY is sent by the monitor once its event source is actually live;
+    // with Type=notify that is the point at which dependents may start.
     if cgroup_realtime_workaround {
         thread::sleep(Duration::from_millis(100));
         // The whole detection is dropped, not just the mount-table cache: the
@@ -143,11 +142,21 @@ pub(crate) fn run(
         }
     }
 
-    if manual_scanning
-        && let Err(e) = start_manual_scanner(config.clone(), tx.clone(), shutdown_flag.clone())
-    {
+    // A low-frequency refresh is unconditional, like System76's: a long-lived
+    // process that changes its name or cgroup, or an event lost by the kernel,
+    // must still be re-evaluated. `--manual-scanning` only raises our nice value
+    // so the walk is less noticeable; it no longer gates the safety net.
+    let _ = manual_scanning;
+    if let Err(e) = start_periodic_scanner(config.clone(), tx.clone(), shutdown_flag.clone()) {
         error!("{e}");
-        error!("--manual-scanning has no event source without that thread.");
+        error!("The periodic refresh thread is required; refusing to run without it.");
+        // The worker is already live on this path: stop and join it before
+        // reconciling, or it could migrate a PID into a cgroup we are removing.
+        shutdown_flag.store(true, SeqCst);
+        let _ = worker_handle.join();
+        crate::monitor::restore_x3d(saved_x3d_mode, "on startup failure");
+        cleanup_on_failure(is_systemd);
+        crate::ipc::unlink_singleton();
         exit(1);
     }
 
@@ -158,6 +167,7 @@ pub(crate) fn run(
         saved_x3d_mode,
         bpf_min_us,
         verbose,
+        is_systemd,
     );
 }
 
@@ -234,7 +244,19 @@ fn settings_from_rule(rule: &serde_json::Value) -> CgroupSettings {
 
     CgroupSettings {
         cpu_quota,
-        cpu_weight: number("CPUWeight"),
+        // Weight 0 is not "unset" on v2: it clamps to 1, about 1% of the
+        // default. A rule that omits the field is different from one that
+        // asks for zero, so reject the latter the same way CPUQuota: 0 is
+        // rejected rather than starving the cgroup.
+        cpu_weight: number("CPUWeight").and_then(|weight| {
+            (weight != 0).then_some(weight).or_else(|| {
+                warn!(
+                    "Cgroup rule: CPUWeight = 0 would nearly starve the cgroup; \
+                     ignoring it and leaving the kernel default (100) in place"
+                );
+                None
+            })
+        }),
     }
 }
 
@@ -266,7 +288,12 @@ pub(crate) fn create_cgroups(rules: &Arc<Rules>) {
 /// removed. Nothing here can fail the reload.
 pub(crate) fn reconcile_cgroups(active_names: &[String]) {
     #[cfg(test)]
-    RECONCILE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        RECONCILE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut last) = LAST_RECONCILE_NAMES.lock() {
+            *last = active_names.to_vec();
+        }
+    }
     log_reconcile_summary(
         "reload",
         ananicy_platform::cgroups::reconcile_cgroups(active_names),
@@ -280,8 +307,20 @@ pub(crate) static RECONCILE_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+pub(crate) static LAST_RECONCILE_NAMES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn reconcile_calls() -> usize {
     RECONCILE_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn last_reconcile_names() -> Vec<String> {
+    LAST_RECONCILE_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The shutdown form of the same reconciliation: with no active rules, every
@@ -297,41 +336,60 @@ pub(crate) fn cleanup_cgroups_on_shutdown() -> ReconcileSummary {
     summary
 }
 
+/// The convergence path in `monitor::finish_join` is not reached when the
+/// daemon exits early (worker spawn failure, monitor construction failure).
+/// Those paths still created rule cgroups at startup, so they must clean up
+/// and tell systemd we are stopping before `exit(1)` skips every `Drop`.
+#[cfg_attr(not(feature = "systemd"), allow(unused_variables))]
+pub(crate) fn cleanup_on_failure(is_systemd: bool) {
+    cleanup_cgroups_on_shutdown();
+    #[cfg(feature = "systemd")]
+    if is_systemd {
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+    }
+}
+
 fn log_reconcile_summary(context: &str, summary: ReconcileSummary) {
     info!(
         "Cgroup cleanup after {}: {} removed ({} retried), {} still active, {} already gone",
         context, summary.removed, summary.busy_retries, summary.active, summary.missing
     );
-    if summary.retained_populated > 0 || summary.skipped_foreign > 0 || summary.failures > 0 {
+    if summary.retained_populated > 0
+        || summary.skipped_foreign > 0
+        || summary.skipped_recreated > 0
+        || summary.failures > 0
+    {
         warn!(
             "Cgroup cleanup after {context}: {} retained because populated, {} skipped as foreign, \
-             {} failures",
-            summary.retained_populated, summary.skipped_foreign, summary.failures
+             {} skipped as recreated, {} failures",
+            summary.retained_populated,
+            summary.skipped_foreign,
+            summary.skipped_recreated,
+            summary.failures
         );
     }
 }
 
-/// Starts the periodic `/proc` walk that `--manual-scanning` asks for.
+/// Starts the unconditional low-frequency `/proc` refresh.
 ///
-/// Without this thread there is no event source at all -- it is the whole point
-/// of the mode -- so a spawn failure is reported rather than swallowed, and the
-/// mode does not pretend to be running.
-fn start_manual_scanner(
+/// It catches processes whose name or cgroup changed after their event, and
+/// events dropped by the kernel. `check_freq` is read on every tick so a
+/// `SIGUSR1` reload of that key takes effect without a restart.
+fn start_periodic_scanner(
     config: Arc<Config>,
     tx: Sender<Process>,
     shutdown_flag: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     spawn_named_thread!("ananicy-scan", move || {
-        // Zero is refused at parse time, so there is no sensible value to
-        // substitute here: an interval of zero would mean a full `/proc` walk in
-        // a tight loop.
-        let check_freq = config.get().check_freq;
         let mut last_scan = Instant::now();
 
         while !shutdown_flag.load(SeqCst) {
             thread::sleep(Duration::from_secs(1));
+            // Zero is refused at parse time, so there is no sensible value to
+            // substitute here: an interval of zero would mean a tight loop.
+            let check_freq = config.get().check_freq;
             if last_scan.elapsed().as_secs() >= check_freq as u64 {
-                debug!("Running periodic manual procfs scan");
+                debug!("Running periodic procfs refresh");
                 ProcfsScanner::full_scan(tx.clone());
                 last_scan = Instant::now();
             }
@@ -433,6 +491,15 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_cpu_weight_is_ignored_like_a_zero_quota() {
+        assert_eq!(
+            settings_from_rule(&rule(r#"{"cgroup":"x","CPUWeight":0}"#)),
+            CgroupSettings::default(),
+            "weight 0 clamps to 1 on v2, which is not what an operator asked for"
+        );
+    }
+
+    #[test]
     fn a_malformed_setting_is_ignored_rather_than_guessed() {
         // A quoted number, a negative one and a boolean are all not settings the
         // daemon can use. Configuring a cgroup with something nobody wrote down
@@ -464,10 +531,10 @@ mod shutdown_cleanup_tests {
             },
             mounts::CgroupInfo,
         },
-        std::{fs, sync::Mutex},
+        std::fs,
     };
 
-    static SHUTDOWN_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_CGROUP_STATE_LOCK as SHUTDOWN_LOCK;
 
     /// The hook the signal thread calls on SIGINT/SIGTERM must do real work
     /// before the process goes away, but must never take the delegated root

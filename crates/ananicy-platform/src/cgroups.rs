@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fmt, fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
@@ -8,9 +9,12 @@ use std::{
 };
 
 use {
-    ananicy_core::worker::{
-        PlatformError,
-        PlatformError::{NotFound, Unsupported},
+    ananicy_core::{
+        config::ForeignCpuWeightPolicy,
+        worker::{
+            CgroupFailureKind, PlatformError,
+            PlatformError::{NotFound, Unsupported},
+        },
     },
     tracing::{debug, warn},
 };
@@ -19,6 +23,7 @@ use crate::{
     cgroup::{
         CgroupError,
         manager::{CgroupController, CgroupManager, no_symlink_component},
+        ownership::cgroup_procs_is_empty,
     },
     mounts::{CgroupInfo, get_cgroup_info},
 };
@@ -104,9 +109,12 @@ pub enum CgroupApplyStatus {
     /// The cgroup was created (or adopted) and every requested setting applied.
     Applied { created: bool },
     /// The cgroup was created (or adopted), but at least one setting failed.
-    SettingsFailed { created: bool },
+    SettingsFailed {
+        created: bool,
+        kind: CgroupFailureKind,
+    },
     /// The cgroup could not be created or resolved; nothing was configured.
-    Failed,
+    Failed { kind: CgroupFailureKind },
 }
 
 impl CgroupApplyStatus {
@@ -115,13 +123,21 @@ impl CgroupApplyStatus {
     pub fn created(self) -> bool {
         matches!(
             self,
-            Self::Applied { created: true } | Self::SettingsFailed { created: true }
+            Self::Applied { created: true } | Self::SettingsFailed { created: true, .. }
         )
     }
 
     /// Whether every requested setting was applied.
     pub fn is_ok(self) -> bool {
         matches!(self, Self::Applied { .. })
+    }
+
+    /// The typed failure reason, if any.
+    pub fn failure_kind(self) -> Option<CgroupFailureKind> {
+        match self {
+            Self::Applied { .. } => None,
+            Self::SettingsFailed { kind, .. } | Self::Failed { kind } => Some(kind),
+        }
     }
 }
 
@@ -135,14 +151,17 @@ impl fmt::Display for CgroupApplyStatus {
                     f.write_str("existing cgroup settings re-applied")
                 }
             }
-            Self::SettingsFailed { created } => {
+            Self::SettingsFailed { created, kind } => {
                 if *created {
-                    f.write_str("cgroup created, but at least one setting failed")
+                    write!(f, "cgroup created, but at least one setting failed: {kind}")
                 } else {
-                    f.write_str("existing cgroup, but at least one setting failed")
+                    write!(
+                        f,
+                        "existing cgroup, but at least one setting failed: {kind}"
+                    )
                 }
             }
-            Self::Failed => f.write_str("cgroup could not be created"),
+            Self::Failed { kind } => write!(f, "cgroup could not be created: {kind}"),
         }
     }
 }
@@ -159,56 +178,97 @@ impl fmt::Display for CgroupApplyStatus {
 /// until the cgroup was deleted by hand. The reference re-applies them
 /// unconditionally for the same reason.
 pub fn create_cgroup(cgroup_name: &str, settings: CgroupSettings) -> CgroupApplyStatus {
+    // An empty name resolves to the delegated root itself (joined() skips
+    // empty segments), and the root is Owned. Accepting it would let a rule
+    // write cpu.max/cpu.weight on the whole delegated subtree.
+    if cgroup_name.trim().is_empty() {
+        debug!("cgroup rule with an empty name rejected");
+        return CgroupApplyStatus::Failed {
+            kind: CgroupFailureKind::InvalidName,
+        };
+    }
     let Some(manager) = get_manager() else {
         debug!(
             "cgroup {} not created: no hierarchy to create it in",
             cgroup_name
         );
-        return CgroupApplyStatus::Failed;
+        return CgroupApplyStatus::Failed {
+            kind: CgroupFailureKind::NoController,
+        };
     };
 
     // Resolved once. `cgroup_exists` used to answer this by resolving the target
     // and dropping the result, and then the branch that acted on the answer
     // resolved the same name again — two identical `PathBuf`s built to ask one
     // question, on a path that runs for every `.cgroups` rule at every reload.
-    let (target, created) = match manager.resolve_target_dir(cgroup_name) {
+    let (target, created_dirs) = match manager.resolve_target_dir(cgroup_name) {
         Some(target) if target.exists() => {
             // `Path::exists()` follows symlinks: an adopted cgroup whose path
             // crosses a link would let a control-file write land outside the
             // delegated subtree. Apply the same guard as the creation path.
             if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
                 debug!("cgroup {cgroup_name} rejected: {e}");
-                return CgroupApplyStatus::Failed;
+                return CgroupApplyStatus::Failed { kind: e.kind() };
             }
-            (target, false)
+            // systemd clears delegated controllers on every fresh start
+            // (core/cgroup.c), so an existing cgroup is not proof that `+cpu`
+            // is still enabled in its parent. Re-check/re-enable on adoption
+            // just as the creation path does, or this rule's quota and weight
+            // silently become no-ops.
+            if let Some(parent) = target.parent()
+                && let Err(e) = manager.ensure_cpu_on_prefix(parent, false)
+            {
+                debug!("cgroup {cgroup_name}: could not re-enable cpu on parent: {e}");
+            }
+            (target, Vec::new())
         }
         // Either there is no hierarchy to name a path in, or the cgroup is not
-        // there yet. Both are `ensure_child`'s to answer, and it resolves the
-        // name again because creating it is where the path is actually needed.
-        _ => match manager.ensure_child(cgroup_name) {
-            Ok(target) => (target, true),
+        // there yet. Both are `ensure_child_tracking`'s to answer, and it
+        // returns every directory it created so nested intermediates are
+        // cleaned up too.
+        _ => match manager.ensure_child_tracking(cgroup_name) {
+            Ok((target, created_dirs)) => (target, created_dirs),
             Err(e) => {
                 debug!("cgroup {cgroup_name} not created: {e}");
-                return CgroupApplyStatus::Failed;
+                return CgroupApplyStatus::Failed { kind: e.kind() };
             }
         },
     };
+
+    let created = created_dirs.iter().any(|dir| dir == &target);
 
     // Applied either way. The manager knows the difference between "the
     // controller is not enabled here" and a real write error, and warns once
     // per cgroup; the status here lets the caller report the rule that asked
     // for it and continue with the remaining rules.
-    let mut failed = false;
-    if let Some(quota) = settings.cpu_quota {
-        failed |= manager.set_cpu_max(&target, quota).is_err();
+    let mut failure_kind: Option<CgroupFailureKind> = None;
+    if let Some(quota) = settings.cpu_quota
+        && let Err(e) = manager.set_cpu_max(&target, quota)
+    {
+        failure_kind.get_or_insert_with(|| e.kind());
     }
     if let Some(weight) = settings.cpu_weight {
-        failed |= manager.set_cpu_weight(&target, weight).is_err();
+        // Rule-driven `.cgroups` weight writes must obey the delegation
+        // boundary just like `set_cpu_max`: an absolute Foreign path can reach
+        // this adoption branch, and must not mutate another writer's cgroup.
+        if crate::cgroup::ownership::CgroupOwnership::classify(
+            &target,
+            manager.delegated_root(),
+            manager.info().version == crate::cgroup::CgroupVersion::V2,
+        ) == crate::cgroup::ownership::CgroupOwnership::Foreign
+        {
+            debug!(
+                "cgroup {cgroup_name}: refusing rule-driven cpu.weight on foreign cgroup {}",
+                target.display()
+            );
+            failure_kind.get_or_insert(CgroupFailureKind::Foreign);
+        } else if let Err(e) = manager.set_cpu_weight(&target, weight) {
+            failure_kind.get_or_insert_with(|| e.kind());
+        }
     }
-    let status = if failed {
-        CgroupApplyStatus::SettingsFailed { created }
-    } else {
-        CgroupApplyStatus::Applied { created }
+    let status = match failure_kind {
+        Some(kind) => CgroupApplyStatus::SettingsFailed { created, kind },
+        None => CgroupApplyStatus::Applied { created },
     };
 
     // Only cgroups *this run* created are eligible for cleanup later. A cgroup
@@ -219,8 +279,18 @@ pub fn create_cgroup(cgroup_name: &str, settings: CgroupSettings) -> CgroupApply
     // A cgroup is registered even if its settings failed: the directory exists
     // and belongs to this run, so leaving it out of the registry would leak it
     // at the next reload or at shutdown.
-    if status.created() && manager.is_removable_owned(&target) {
-        record_created(cgroup_name, &target);
+    let base = manager
+        .delegated_root()
+        .unwrap_or(&manager.info().mount_point);
+    for dir in &created_dirs {
+        if !manager.is_removable_owned(dir) {
+            continue;
+        }
+        if dir == &target {
+            record_created(cgroup_name, dir);
+        } else if let Ok(rel) = dir.strip_prefix(base) {
+            record_created(&rel.to_string_lossy(), dir);
+        }
     }
 
     status
@@ -239,7 +309,17 @@ pub fn create_cgroup(cgroup_name: &str, settings: CgroupSettings) -> CgroupApply
 /// practice by the number of `.cgroups` rules, which is a property of the rule
 /// set rather than of how long the daemon has been running. Do not reintroduce
 /// a capacity without adding an eviction path that cleans the evicted path too.
-type CreatedRegistry = Arc<Mutex<HashMap<String, PathBuf>>>;
+#[derive(Clone)]
+struct CreatedEntry {
+    name: String,
+    /// The inode we created, so a path deleted and recreated by another tool
+    /// is never reset or removed on the strength of its name alone.
+    inode: Option<u64>,
+}
+
+/// Keyed by resolved `PathBuf` so rule aliases that resolve to the same
+/// directory share one registry entry instead of colliding under different names.
+type CreatedRegistry = Arc<Mutex<HashMap<PathBuf, CreatedEntry>>>;
 
 /// The old LRU capacity, kept only so the regression test can exceed the
 /// bound that used to drop entries before reconciliation.
@@ -253,13 +333,20 @@ fn created_registry() -> &'static CreatedRegistry {
 
 fn record_created(name: &str, path: &Path) {
     if let Ok(mut registry) = created_registry().lock() {
-        registry.insert(name.to_string(), path.to_path_buf());
+        let inode = fs::metadata(path).ok().map(|meta| meta.ino());
+        registry.insert(
+            path.to_path_buf(),
+            CreatedEntry {
+                name: name.to_string(),
+                inode,
+            },
+        );
     }
 }
 
-fn forget_created(name: &str) {
+fn forget_created(path: &Path) {
     if let Ok(mut registry) = created_registry().lock() {
-        registry.remove(name);
+        registry.remove(path);
     }
 }
 
@@ -268,7 +355,7 @@ pub fn created_cgroup_names() -> Vec<String> {
     let Ok(registry) = created_registry().lock() else {
         return Vec::new();
     };
-    registry.keys().cloned().collect()
+    registry.values().map(|entry| entry.name.clone()).collect()
 }
 
 /// Forgets every recorded cgroup. Intended for tests, which replace the
@@ -337,6 +424,8 @@ pub struct ReconcileSummary {
     pub retained_populated: usize,
     /// Entries refused because the path is no longer inside the delegated root.
     pub skipped_foreign: usize,
+    /// Entries whose path was deleted and recreated since we created it.
+    pub skipped_recreated: usize,
     /// `EBUSY` rmdir retries that succeeded on a later attempt.
     pub busy_retries: usize,
     /// Settings resets or rmdirs that failed; the daemon carries on regardless.
@@ -372,18 +461,38 @@ pub fn reconcile_cgroups_with(
 
     // Snapshot before touching the filesystem: the lock protects the map, not
     // the cgroups, and holding it across I/O would stall a concurrent reload.
-    let entries: Vec<(String, PathBuf)> = {
+    let mut entries: Vec<(String, PathBuf, Option<u64>)> = {
         let Ok(registry) = created_registry().lock() else {
             return summary;
         };
         registry
             .iter()
-            .map(|(name, path)| (name.clone(), path.clone()))
+            .map(|(path, entry)| (entry.name.clone(), path.clone(), entry.inode))
             .collect()
     };
 
-    for (name, path) in entries {
-        if active_names.iter().any(|active| active == &name) {
+    // Remove children before their parents. A parent with an empty child
+    // looks non-empty to `cgroup_is_empty`; if the HashMap happened to yield
+    // the parent first it would be retained and, because the ledger is
+    // process-local, never cleaned up on the next run either.
+    entries.sort_by_key(|(_, path, _)| std::cmp::Reverse(path.components().count()));
+
+    // Compare resolved paths, not raw rule names: `foo` and
+    // `/system.slice/ananicy.service/foo` can name the same directory, and
+    // removing one rule must not delete a cgroup the other still asks for.
+    let active_paths: Vec<PathBuf> = active_names
+        .iter()
+        .filter_map(|name| manager.resolve_target_dir(name))
+        .collect();
+
+    for (name, path, inode) in entries {
+        // An implicitly created intermediate directory stays active as long as
+        // any active rule resolves at or beneath it, so reloads do not warn
+        // about keeping an ancestor that a live rule still needs.
+        if active_paths
+            .iter()
+            .any(|active| active == &path || active.starts_with(&path))
+        {
             summary.active += 1;
             continue;
         }
@@ -394,11 +503,33 @@ pub fn reconcile_cgroups_with(
                 name,
                 path.display()
             );
+            // A re-detected delegation root makes this entry permanently
+            // Foreign. Keep it out of the ledger so it does not warn on every
+            // later reload; the directory itself is left untouched.
+            forget_created(&path);
             continue;
         }
-        if !path.exists() {
-            summary.missing += 1;
-            forget_created(&name);
+        // One metadata read classifies both existence and identity. A separate
+        // `exists()` followed by `metadata()` would report "recreated" for a
+        // path that was simply deleted in between.
+        let metadata = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                summary.missing += 1;
+                forget_created(&path);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if inode.is_some_and(|recorded| recorded != metadata.ino()) {
+            warn!(
+                "Cgroup '{}' at {} was recreated by another writer since this run created it; \
+                 refusing to reset or remove it",
+                name,
+                path.display()
+            );
+            summary.skipped_recreated += 1;
+            forget_created(&path);
             continue;
         }
 
@@ -417,6 +548,12 @@ pub fn reconcile_cgroups_with(
             continue;
         }
 
+        if !still_same_cgroup(&path, inode) {
+            summary.skipped_recreated += 1;
+            forget_created(&path);
+            continue;
+        }
+
         if let Err(error) = manager.reset_cpu_settings(&path) {
             summary.failures += 1;
             warn!(
@@ -425,6 +562,26 @@ pub fn reconcile_cgroups_with(
                 path.display(),
                 error
             );
+        }
+
+        // The emptiness check and the reset were not atomic. Re-check before
+        // deleting so a process moved in during the reset is not removed out
+        // from under the rule that owns it.
+        if !cgroup_is_empty(&path) {
+            summary.retained_populated += 1;
+            warn!(
+                "Cgroup '{}' at {} became populated while its settings were being reset; \
+                 keeping it. Its cpu settings were restored to kernel defaults.",
+                name,
+                path.display()
+            );
+            continue;
+        }
+
+        if !still_same_cgroup(&path, inode) {
+            summary.skipped_recreated += 1;
+            forget_created(&path);
+            continue;
         }
 
         match manager.remove_cgroup(
@@ -437,7 +594,7 @@ pub fn reconcile_cgroups_with(
             Ok(retries) => {
                 summary.removed += 1;
                 summary.busy_retries += retries;
-                forget_created(&name);
+                forget_created(&path);
             }
             Err(error) => {
                 summary.failures += 1;
@@ -454,6 +611,43 @@ pub fn reconcile_cgroups_with(
     summary
 }
 
+/// Re-verify identity right before a destructive step. A path deleted and
+/// recreated between our earlier check and the write would otherwise have its
+/// settings reset or be removed on the strength of its name alone.
+fn still_same_cgroup(path: &Path, expected: Option<u64>) -> bool {
+    match expected {
+        Some(inode) => fs::metadata(path).is_ok_and(|meta| meta.ino() == inode),
+        None => path.exists(),
+    }
+}
+
+/// Strictly parses `cgroup.events` for the `populated` key.
+/// Rejects missing, duplicate, or malformed `populated` entries by returning `None`.
+pub fn parse_cgroup_events_populated(content: &str) -> Option<bool> {
+    let mut populated: Option<bool> = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if key == "populated" {
+            if populated.is_some() {
+                return None;
+            }
+            let val = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            populated = match val {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => return None,
+            };
+        }
+    }
+    populated
+}
+
 /// Whether a cgroup has no processes, including processes in its children.
 ///
 /// `cgroup.events` is the authoritative answer when the kernel exposes it: an
@@ -461,20 +655,46 @@ pub fn reconcile_cgroups_with(
 /// would fail with `ENOTEMPTY`. Older or synthetic hierarchies may only have
 /// `cgroup.procs`; there, an unreadable file means "keep it", never "delete".
 fn cgroup_is_empty(target: &Path) -> bool {
-    if let Ok(events) = fs::read_to_string(target.join("cgroup.events"))
-        && let Some(populated) = events
-            .lines()
-            .find_map(|line| line.strip_prefix("populated "))
+    // `populated` counts tasks, not child cgroups. An empty child still makes
+    // `rmdir` fail with ENOTEMPTY, so refuse to treat its parent as removable.
+    if let Ok(entries) = fs::read_dir(target)
+        && entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
     {
-        return populated.trim() == "0";
+        return false;
     }
-    match fs::read_to_string(target.join("cgroup.procs")) {
-        Ok(procs) => procs.trim().is_empty(),
-        Err(_) => false,
+    if let Ok(events) = fs::read_to_string(target.join("cgroup.events")) {
+        return matches!(parse_cgroup_events_populated(&events), Some(false));
+    }
+    cgroup_procs_is_empty(target)
+}
+
+fn map_cgroup_error(error: CgroupError) -> PlatformError {
+    match error {
+        CgroupError::Gone | CgroupError::NotFound => NotFound,
+        other => PlatformError::Cgroup {
+            kind: other.kind(),
+            errno: other.raw_os_error(),
+        },
     }
 }
 
 pub fn add_pid_to_cgroup(pid: i32, cgroup_name: &str) -> Result<(), PlatformError> {
+    add_pid_to_cgroup_with_current(pid, cgroup_name, None)
+}
+
+pub fn add_pid_to_cgroup_with_current(
+    pid: i32,
+    cgroup_name: &str,
+    current_cgroup: Option<&ananicy_core::cgroup::CgroupIdentity>,
+) -> Result<(), PlatformError> {
+    if pid <= 1 {
+        return Err(PlatformError::Cgroup {
+            kind: CgroupFailureKind::ProtectedPid,
+            errno: None,
+        });
+    }
     let manager = get_manager().ok_or(Unsupported)?;
 
     // A cgroup is expected to be created first, either by `create_cgroup` or by
@@ -485,30 +705,56 @@ pub fn add_pid_to_cgroup(pid: i32, cgroup_name: &str) -> Result<(), PlatformErro
     if !target.exists() {
         return Err(NotFound);
     }
+    if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
+        debug!("cgroup {cgroup_name} rejected: {e}");
+        return Err(map_cgroup_error(e));
+    }
+    // Skip redundant `cgroup.procs` writes when the caller's cached resolver
+    // reports the process is already placed in the target cgroup (v2).
+    if manager.info().version == crate::cgroup::CgroupVersion::V2
+        && let Some(current) = current_cgroup
+        && manager.resolve_process_path(current.path.as_path()).ok() == Some(target.clone())
+    {
+        return Ok(());
+    }
     match manager.move_pid(pid, &target) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // A process that exited during the move is not a rule failure: say
-            // what actually happened instead of collapsing every typed cgroup
-            // error into `Unsupported`.
             debug!("cgroup {cgroup_name}: could not add pid {pid}: {e}");
-            if matches!(e, CgroupError::Gone) {
-                Err(NotFound)
-            } else {
-                Err(Unsupported)
-            }
+            Err(map_cgroup_error(e))
         }
     }
 }
 
 pub fn set_cpu_weight_for_cgroup(cgroup_name: &str, weight: u32) -> Result<(), PlatformError> {
+    set_cpu_weight_for_cgroup_with_policy(cgroup_name, weight, ForeignCpuWeightPolicy::Warn)
+}
+
+pub fn set_cpu_weight_for_cgroup_with_policy(
+    cgroup_name: &str,
+    weight: u32,
+    policy: ForeignCpuWeightPolicy,
+) -> Result<(), PlatformError> {
     let manager = get_manager().ok_or(Unsupported)?;
     let target = manager.resolve_target_dir(cgroup_name).ok_or(NotFound)?;
-    match manager.set_cpu_weight(&target, weight) {
+    // The resolver strips the `(deleted)` marker from /proc/<pid>/cgroup. A
+    // deleted-and-recreated path can now name a different cgroup, so never
+    // reweight a path that no longer exists at write time.
+    if !target.exists() {
+        return Err(NotFound);
+    }
+    if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
+        debug!("cgroup {cgroup_name} rejected: {e}");
+        return Err(map_cgroup_error(e));
+    }
+    // A complete fix for the delete/recreate window needs a pinned dirfd and
+    // `openat2` (Wave 3 H1); a second path-based metadata read here would not
+    // narrow the gap to `open_control` and would only give false assurance.
+    match manager.set_cpu_weight_with_policy(&target, weight, policy) {
         Ok(()) => Ok(()),
         Err(e) => {
             debug!("cgroup {cgroup_name}: could not set cpu weight: {e}");
-            Err(Unsupported)
+            Err(map_cgroup_error(e))
         }
     }
 }

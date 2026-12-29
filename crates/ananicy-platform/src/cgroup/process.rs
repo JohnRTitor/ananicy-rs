@@ -29,6 +29,19 @@ impl LinuxCgroupResolver {
     }
 }
 
+/// Extracts the unified cgroup v2 path from `/proc/<pid>/cgroup` contents.
+/// Strips a trailing ` (deleted)` marker and rejects `/../` namespace escapes.
+pub fn parse_v2_cgroup_line(content: &str) -> Option<CgroupPath> {
+    // v2 looks like "0::/user.slice/..."
+    let path_str = content.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let path = path_str.trim_end_matches(" (deleted)");
+    // Reject paths that start with /../ (escaping cgroup namespace)
+    if path.starts_with("/../") {
+        return None;
+    }
+    Some(CgroupPath::new(path))
+}
+
 impl CgroupProcessResolver for LinuxCgroupResolver {
     fn resolve(&self, pid: i32) -> io::Result<Option<CgroupIdentity>> {
         if self.version == CgroupVersion::None || self.version == CgroupVersion::V1 {
@@ -42,19 +55,7 @@ impl CgroupProcessResolver for LinuxCgroupResolver {
             Err(e) => return Err(e),
         };
 
-        // v2 looks like "0::/user.slice/..."
-        let Some(path_str) = content.lines().find_map(|line| line.strip_prefix("0::")) else {
-            return Ok(None);
-        };
-
-        let path = path_str.trim_end_matches(" (deleted)");
-        // Reject paths that start with /../ (escaping cgroup namespace)
-        if path.starts_with("/../") {
-            return Ok(None);
-        }
-        Ok(Some(CgroupIdentity {
-            path: CgroupPath::new(path),
-        }))
+        Ok(parse_v2_cgroup_line(&content).map(|path| CgroupIdentity { path }))
     }
 }
 
@@ -495,6 +496,57 @@ mod tests {
                 1,
                 "and none re-resolved"
             );
+        }
+
+        #[test]
+        fn production_v2_cgroup_line_parser_handles_edge_cases() {
+            assert_eq!(
+                parse_v2_cgroup_line("0::/system.slice/ananicy.service\n")
+                    .map(|p| p.as_path().to_owned()),
+                Some(std::path::PathBuf::from("/system.slice/ananicy.service"))
+            );
+            assert_eq!(
+                parse_v2_cgroup_line("0::/app.scope (deleted)\n").map(|p| p.as_path().to_owned()),
+                Some(std::path::PathBuf::from("/app.scope"))
+            );
+            assert_eq!(
+                parse_v2_cgroup_line("0::/\n").map(|p| p.as_path().to_owned()),
+                Some(std::path::PathBuf::from("/"))
+            );
+            assert!(parse_v2_cgroup_line("0::/../escape\n").is_none());
+            assert!(parse_v2_cgroup_line("1:cpu:/legacy\n").is_none());
+            assert_eq!(
+                parse_v2_cgroup_line("1:cpu:/legacy\n0::/unified.scope\n")
+                    .map(|p| p.as_path().to_owned()),
+                Some(std::path::PathBuf::from("/unified.scope"))
+            );
+        }
+
+        #[test]
+        fn caching_resolver_evicts_least_recently_used_entry() {
+            let inner = Counting {
+                answer: Some(answer("/lru.scope")),
+                ..Default::default()
+            };
+            let resolver = CachingCgroupResolver::new(&inner, 2, Duration::from_secs(60));
+            let pid = us();
+            // Same live pid is valid; insert synthetic cache entries directly to
+            // exercise capacity eviction deterministically without needing 3 live pids.
+            let mut cache = resolver.cache.write().unwrap();
+            let now = Instant::now();
+            cache.put(1, (10, Some(answer("/one.scope")), now));
+            cache.put(2, (20, Some(answer("/two.scope")), now));
+            // Touch 1 so 2 becomes LRU.
+            let _ = cache.get(&1);
+            cache.put(3, (30, Some(answer("/three.scope")), now));
+            assert!(cache.contains(&1));
+            assert!(
+                !cache.contains(&2),
+                "least recently used entry must be evicted"
+            );
+            assert!(cache.contains(&3));
+            drop(cache);
+            let _ = resolver.resolve(pid);
         }
     }
 }

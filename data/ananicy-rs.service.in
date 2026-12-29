@@ -5,15 +5,20 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
+# READY=1 is sent once the event source (netlink or BPF) is actually live, so
+# dependents do not start before rules can be applied.
+Type=notify
 ExecStart=@bindir@/ananicy-rs start
 ExecReload=@bindir@/ananicy-rs --reload
 Nice=-5
 SuccessExitStatus=143
 OOMScoreAdjust=-999
 
-# The daemon announces readiness and shutdown with `sd_notify`. Without this the
-# unit is `Type=simple`, whose default `NotifyAccess=` is `none`, so both
-# notifications are discarded by the manager and the calls do nothing at all.
+# The daemon announces readiness and shutdown with `sd_notify`. This template
+# is for a build with the `systemd` feature; without that feature `Type=notify`
+# would wait for a READY that is never sent, so custom builds must use a
+# `Type=simple` unit. `NotifyAccess=main` is the default for `Type=notify` and
+# is stated explicitly here so the requirement is visible.
 NotifyAccess=main
 
 # Delegate the subtree above this unit's cgroup. This does not grant control over

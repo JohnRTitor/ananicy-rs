@@ -92,32 +92,32 @@ pub fn set_priority(pid: i32, tids: &[i32], nice_value: i32) -> Result<(), Platf
     }
 }
 
+const SCHED_FLAG_LATENCY_NICE: u64 = 0x80;
+
+/// Builds the `sched_attr` used for `latency_nice`.
+///
+/// `SCHED_FLAG_KEEP_POLICY` is not optional: without it `sched_setattr(2)`
+/// treats the zeroed `sched_policy` as `SCHED_OTHER` and demotes `SCHED_BATCH`,
+/// `SCHED_IDLE`, and realtime tasks.
+fn build_latency_nice_attr(latency_nice_value: i32) -> sched_attr {
+    sched_attr {
+        size: std::mem::size_of::<sched_attr>() as u32,
+        sched_policy: SCHED_NORMAL,
+        sched_flags: SCHED_FLAG_LATENCY_NICE
+            | crate::abi::sched_attr::SCHED_FLAG_KEEP_PARAMS
+            | crate::abi::sched_attr::SCHED_FLAG_KEEP_POLICY,
+        sched_latency_nice: latency_nice_value,
+        ..Default::default()
+    }
+}
+
 pub fn set_latency_nice(
     pid: i32,
     tids: &[i32],
     latency_nice_value: i32,
 ) -> Result<(), PlatformError> {
-    // `SCHED_FLAG_KEEP_POLICY` is not optional here. `sched_setattr(2)` rejects
-    // a negative `sched_policy` outright and only substitutes the kernel's
-    // "leave the policy alone" sentinel when this flag is set; without it, a
-    // zero-filled `sched_attr` asks for `SCHED_OTHER` and the task is *moved*
-    // onto it. `SCHED_FLAG_KEEP_PARAMS` alone does not help: it skips
-    // `__setscheduler_params()`, which is what would have written the policy,
-    // but the class is still recomputed from `attr->sched_policy` and applied.
-    // So writing a latency nice would have demoted every `SCHED_BATCH`,
-    // `SCHED_IDLE` and real-time task it was asked to touch.
-    const SCHED_FLAG_LATENCY_NICE: u64 = 0x80;
-
     let results = tids.iter().map(|&tid| {
-        let attr = sched_attr {
-            size: std::mem::size_of::<sched_attr>() as u32,
-            sched_policy: SCHED_NORMAL,
-            sched_flags: SCHED_FLAG_LATENCY_NICE
-                | crate::abi::sched_attr::SCHED_FLAG_KEEP_PARAMS
-                | crate::abi::sched_attr::SCHED_FLAG_KEEP_POLICY,
-            sched_latency_nice: latency_nice_value,
-            ..Default::default()
-        };
+        let attr = build_latency_nice_attr(latency_nice_value);
 
         crate::abi::sched_attr::sched_setattr(tid, &attr, 0)
     });
@@ -147,7 +147,12 @@ pub fn get_latency_nice(pid: i32) -> Option<i32> {
     Some(attr.sched_latency_nice)
 }
 
-pub fn set_io_priority(pid: i32, io_class: &str, value: i32) -> Result<(), PlatformError> {
+pub fn set_io_priority(
+    pid: i32,
+    tids: &[i32],
+    io_class: &str,
+    value: i32,
+) -> Result<(), PlatformError> {
     let io_class_value = match io_class {
         "best-effort" => IOPRIO_CLASS_BE,
         "realtime" => IOPRIO_CLASS_RT,
@@ -175,12 +180,18 @@ pub fn set_io_priority(pid: i32, io_class: &str, value: i32) -> Result<(), Platf
     }
 
     let io_prio = ioprio_prio_value(io_class_value, value);
-
-    if let Err(e) = ioprio_set(IOPRIO_WHO_PROCESS, pid, io_prio) {
-        test_errno(e, "set_io_priority", pid)
-    } else {
-        debug!("set_io_priority: Successfully applied to {}", pid);
-        Ok(())
+    // I/O priority is per task despite the process-wide WHO_PROCESS name:
+    // System76 iterates /proc/<pid>/task, and our own nice/sched/affinity are
+    // per-TID too. A leader-only write left worker threads at their old class.
+    let results = tids
+        .iter()
+        .map(|&tid| ioprio_set(IOPRIO_WHO_PROCESS, tid, io_prio));
+    match first_real_error(results) {
+        None => {
+            debug!("set_io_priority: Successfully applied to {}", pid);
+            Ok(())
+        }
+        Some(e) => test_errno(e, "set_io_priority", pid),
     }
 }
 
@@ -302,7 +313,7 @@ mod tests {
         // The worker treats a skippable error as "this attribute did not apply,
         // carry on with the rest of the rule" and everything else as "the rule
         // cannot be applied". A typo in `ioclass` is the former.
-        match set_io_priority(DEAD_PID, "best-effortt", 3) {
+        match set_io_priority(DEAD_PID, &[DEAD_PID], "best-effortt", 3) {
             Err(PlatformError::Skipped(message)) => {
                 assert!(
                     message.contains("best-effortt"),
@@ -317,14 +328,14 @@ mod tests {
     fn an_unapplicable_class_is_not_an_error() {
         // `none` is recognised, so it is not a skipped attribute: the rule did
         // everything it asked to, there was simply nothing to write.
-        assert!(set_io_priority(DEAD_PID, "none", 0).is_ok());
+        assert!(set_io_priority(DEAD_PID, &[DEAD_PID], "none", 0).is_ok());
     }
 
     #[test]
     fn a_recognised_class_reaches_the_kernel() {
         // Nothing is pre-empted for a valid class, so a dead PID surfaces the
         // kernel's own ESRCH. That proves the guard did not swallow it.
-        match set_io_priority(DEAD_PID, "idle", 0) {
+        match set_io_priority(DEAD_PID, &[DEAD_PID], "idle", 0) {
             Err(PlatformError::NotFound) => {}
             other => panic!("expected the kernel to reject a dead pid, got {other:?}"),
         }
@@ -499,6 +510,27 @@ mod per_thread_tests {
         assert!(
             matches!(outcome, Err(PlatformError::NotFound)),
             "expected NotFound, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn latency_nice_attr_preserves_policy_and_params() {
+        let attr = build_latency_nice_attr(7);
+        let size = attr.size;
+        let flags = attr.sched_flags;
+        let value = attr.sched_latency_nice;
+        assert_eq!(size, 60);
+        assert_eq!(value, 7);
+        assert_ne!(flags & 0x80, 0, "SCHED_FLAG_LATENCY_NICE must be set");
+        assert_ne!(
+            flags & crate::abi::sched_attr::SCHED_FLAG_KEEP_POLICY,
+            0,
+            "SCHED_FLAG_KEEP_POLICY must be set"
+        );
+        assert_ne!(
+            flags & crate::abi::sched_attr::SCHED_FLAG_KEEP_PARAMS,
+            0,
+            "SCHED_FLAG_KEEP_PARAMS must be set"
         );
     }
 }

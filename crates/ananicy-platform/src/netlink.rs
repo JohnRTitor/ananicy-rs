@@ -1,6 +1,6 @@
 use {
     ananicy_core::types::Pid,
-    rustix::{fs::OFlags, io::Errno, time::Timespec},
+    rustix::{buffer::spare_capacity, event::epoll, fs::OFlags, io::Errno, time::Timespec},
     std::{
         os::fd::BorrowedFd,
         process::id,
@@ -8,6 +8,8 @@ use {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        thread,
+        time::{Duration, Instant},
     },
     tracing::warn,
 };
@@ -72,9 +74,23 @@ fn errno_of(e: &neli::err::SocketError) -> Option<Errno> {
 fn classify_recv_error(e: &neli::err::SocketError) -> RecvFailure {
     match errno_of(e) {
         Some(Errno::NOBUFS) => RecvFailure::BufferOverrun,
-        Some(Errno::AGAIN) => RecvFailure::Drained,
+        // A signal interrupting recv says nothing about the socket. Reconnect
+        // and a full scan would be a disproportionate response (and ananicy-cpp
+        // and System76 both simply continue).
+        Some(Errno::AGAIN | Errno::INTR) => RecvFailure::Drained,
         _ => RecvFailure::Fatal,
     }
+}
+
+/// The single place the listener waits for epoll events. Keeping the call in a
+/// helper lets a test exercise the exact buffer shape production uses rather
+/// than a detached copy of it.
+fn wait_for_events<Fd: rustix::fd::AsFd>(
+    epoll_fd: Fd,
+    events: &mut Vec<epoll::Event>,
+    timeout: &Timespec,
+) -> io::Result<usize> {
+    epoll::wait(epoll_fd, spare_capacity(events), Some(timeout)).map_err(io::Error::from)
 }
 
 /// Carries a socket error back as an `io::Error` with its errno intact.
@@ -149,8 +165,8 @@ pub struct NetlinkMonitor {
 /// upper-bound — `MAX_ARG_STRLEN` is 128 KiB — and storing it verbatim at
 /// `REPORTED_NAMES_CAPACITY` entries would let any unprivileged local process
 /// make this cache cost a gigabyte against a `MemoryMax=64M`. Storing a digest
-/// fixes the size at 16 bytes per entry, so the whole cache is bounded at about
-/// 128 KiB no matter what names pass through it.
+/// fixes the size at 32 bytes per entry (digest plus start time), so the whole
+/// cache is bounded at about 256 KiB no matter what names pass through it.
 ///
 /// This is the same reasoning as `Rules::MAX_CACHEABLE_NAME`, arrived at the
 /// second time; the first time it was applied to the rule cache and missed here.
@@ -158,13 +174,16 @@ pub struct NetlinkMonitor {
 struct Identity {
     len: u32,
     digest: u64,
+    /// A recycled pid that resolves to the same name is a different process
+    /// and must be reported again. The start time is what tells them apart.
+    start_time: Option<u64>,
 }
 
 impl Identity {
     /// FNV-1a. Not chosen for cryptographic strength: it only has to tell one
     /// process' name from another's, and the cost of a collision is one process
     /// not being re-reported, not a security property.
-    fn of(name: &str) -> Self {
+    fn of(name: &str, start_time: Option<u64>) -> Self {
         let mut digest = 0xcbf2_9ce4_8422_2325u64;
         for byte in name.as_bytes() {
             digest ^= u64::from(*byte);
@@ -173,6 +192,7 @@ impl Identity {
         Self {
             len: name.len() as u32,
             digest,
+            start_time,
         }
     }
 }
@@ -209,8 +229,8 @@ struct ReportedNames {
 
 /// How many pids' last-reported identities are remembered. Comfortably above the
 /// number of concurrently live processes on a large machine, and small enough
-/// that the bookkeeping is free. At 16 bytes of identity per entry the whole
-/// cache is ~128 KiB at this size.
+/// that the bookkeeping is free. At 32 bytes of identity per entry the whole
+/// cache is ~256 KiB at this size.
 const REPORTED_NAMES_CAPACITY: usize = 8192;
 
 impl ReportedNames {
@@ -226,8 +246,8 @@ impl ReportedNames {
 
     /// Records `name` as `pid`'s reported identity and answers whether the
     /// caller should hand the process to the worker.
-    fn should_report(&mut self, pid: i32, name: &str) -> bool {
-        let identity = Identity::of(name);
+    fn should_report(&mut self, pid: i32, name: &str, start_time: Option<u64>) -> bool {
+        let identity = Identity::of(name, start_time);
         match self.seen.get(&pid) {
             Some(previous) if *previous == identity => false,
             _ => {
@@ -236,6 +256,35 @@ impl ReportedNames {
             }
         }
     }
+}
+
+/// Builds the 8-byte Linux 6.6+ `struct proc_input` payload subscribing only
+/// to `PROC_EVENT_EXEC | PROC_EVENT_COMM` (keeps `prctl` renames while letting
+/// the kernel drop noisy `FORK`/`EXIT`/etc. events before delivery).
+fn proc_input_filter_payload() -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend_from_slice(&libc::PROC_CN_MCAST_LISTEN.to_ne_bytes());
+    let mask = libc::PROC_EVENT_EXEC | libc::PROC_EVENT_COMM;
+    payload.extend_from_slice(&mask.to_ne_bytes());
+    payload
+}
+
+/// Parses a kernel release string such as `"6.12.4-arch1-1"` into `(major, minor)`.
+fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(['.', '-', '+']);
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Linux 6.6 introduced `struct proc_input` event filtering for `cn_proc`.
+/// Older kernels silently ignore messages whose length is not `sizeof(u32)`, so
+/// only send the filtered payload on kernels >= 6.6.
+fn kernel_supports_proc_filter() -> bool {
+    let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
+        return false;
+    };
+    parse_kernel_release(release.trim()).is_some_and(|v| v >= (6, 6))
 }
 
 impl NetlinkMonitor {
@@ -262,33 +311,68 @@ impl NetlinkMonitor {
             );
         }
 
-        let subscribe = NlmsghdrBuilder::default()
-            .nl_type(Nlmsg::Done)
-            .nl_flags(NlmF::empty())
-            .nl_pid(pid)
-            .nl_payload(NlPayload::Payload(
-                neli::connector::CnMsgBuilder::default()
-                    .idx(CnMsgIdx::Proc)
-                    .val(CnMsgVal::Proc)
-                    .payload(ProcCnMcastOp::Listen)
-                    .build()
-                    .map_err(|e| io::Error::other(format!("CnMsg error: {}", e)))?,
-            ))
-            .build()
-            .map_err(|e| io::Error::other(format!("Nlmsghdr error: {}", e)))?;
+        let subscribed_filtered = if kernel_supports_proc_filter() {
+            let filtered = NlmsghdrBuilder::default()
+                .nl_type(Nlmsg::Done)
+                .nl_flags(NlmF::empty())
+                .nl_pid(pid)
+                .nl_payload(NlPayload::Payload(
+                    neli::connector::CnMsgBuilder::default()
+                        .idx(CnMsgIdx::Proc)
+                        .val(CnMsgVal::Proc)
+                        .payload(proc_input_filter_payload())
+                        .build()
+                        .map_err(|e| io::Error::other(format!("CnMsg error: {}", e)))?,
+                ))
+                .build()
+                .map_err(|e| io::Error::other(format!("Nlmsghdr error: {}", e)))?;
+            match sock.send(&filtered) {
+                Ok(()) => {
+                    debug!("Netlink proc connector subscribed with EXEC|COMM kernel filter");
+                    true
+                }
+                Err(e) => {
+                    debug!("Netlink filtered subscribe failed ({e}); falling back to full Listen");
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
-        sock.send(&subscribe)
-            .map_err(|e| io::Error::other(format!("Netlink send error: {}", e)))?;
+        if !subscribed_filtered {
+            let subscribe = NlmsghdrBuilder::default()
+                .nl_type(Nlmsg::Done)
+                .nl_flags(NlmF::empty())
+                .nl_pid(pid)
+                .nl_payload(NlPayload::Payload(
+                    neli::connector::CnMsgBuilder::default()
+                        .idx(CnMsgIdx::Proc)
+                        .val(CnMsgVal::Proc)
+                        .payload(ProcCnMcastOp::Listen)
+                        .build()
+                        .map_err(|e| io::Error::other(format!("CnMsg error: {}", e)))?,
+                ))
+                .build()
+                .map_err(|e| io::Error::other(format!("Nlmsghdr error: {}", e)))?;
+
+            sock.send(&subscribe)
+                .map_err(|e| io::Error::other(format!("Netlink send error: {}", e)))?;
+        }
 
         Ok(Self { sock })
     }
 
+    /// `on_ready` runs after nonblocking mode and epoll registration succeed,
+    /// immediately before the receive loop, so systemd readiness means events
+    /// can actually be delivered.
     pub fn listen(
         &mut self,
         tx: Sender<Process>,
         shutdown_flag: Arc<AtomicBool>,
+        on_ready: impl FnOnce(),
     ) -> Result<(), io::Error> {
-        use {rustix::event::epoll, std::os::unix::io::AsRawFd};
+        use std::os::unix::io::AsRawFd;
 
         let fd = self.sock.as_raw_fd();
         // SAFETY: `fd` comes from `self.sock`, and `&mut self` is borrowed for
@@ -306,9 +390,16 @@ impl NetlinkMonitor {
             epoll::EventData::new_u64(1),
             epoll::EventFlags::IN,
         )?;
+        on_ready();
 
-        let mut event_list: Vec<epoll::Event> = Vec::with_capacity(1);
+        // rustix's `Buffer for &mut Vec<T>` passes the vector's *length* as
+        // `maxevents`, not its capacity. `Vec::with_capacity(1)` therefore asks
+        // the kernel for zero events: `epoll_pwait` returns `EINVAL` at once,
+        // the error arm spins, and `recv` below is never reached. Ask for the
+        // spare capacity explicitly and trust the returned count instead.
+        let mut event_list: Vec<epoll::Event> = Vec::with_capacity(16);
         let mut reported = ReportedNames::new();
+        let mut last_epoll_error: Option<Instant> = None;
 
         info!("Starting epoll-based Netlink event loop");
 
@@ -321,17 +412,32 @@ impl NetlinkMonitor {
                 tv_sec: 0,
                 tv_nsec: 100_000_000,
             };
-            match epoll::wait(&epoll_fd, &mut event_list, Some(&timeout)) {
-                Ok(_) => {
-                    if event_list.is_empty() {
-                        continue; // Timeout
-                    }
-                }
-                Err(Errno::INTR) => continue,
-                Err(e) => {
-                    error!("epoll_wait error: {}", e);
+            let ready = match wait_for_events(&epoll_fd, &mut event_list, &timeout) {
+                Ok(ready) => ready,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    event_list.clear();
                     continue;
                 }
+                Err(e) => {
+                    // A genuinely broken fd would log on every pass through
+                    // this loop, so keep the error visible but bounded.
+                    if last_epoll_error.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                        error!("epoll_wait error: {}", e);
+                        last_epoll_error = Some(Instant::now());
+                    }
+                    // Without a delay a permanently bad fd would spin at
+                    // 100% CPU while the log is throttled to once a second.
+                    thread::sleep(Duration::from_millis(10));
+                    event_list.clear();
+                    continue;
+                }
+            };
+            // The events themselves carry no information we use — the socket
+            // is drained below — but the vector must be emptied so it cannot
+            // grow for the lifetime of the daemon.
+            event_list.clear();
+            if ready == 0 {
+                continue; // Timeout
             }
 
             loop {
@@ -371,12 +477,17 @@ impl NetlinkMonitor {
                     };
 
                     let name = get_command_from_pid(pid);
-                    if !reported.should_report(pid, &name) {
+                    let start_time = crate::procfs::get_start_time(pid);
+                    if !reported.should_report(pid, &name, start_time) {
                         continue;
                     }
 
                     if tx
-                        .send(Process::new(Pid(pid), name).with_authoritative_name())
+                        .send(
+                            Process::new(Pid(pid), name)
+                                .with_authoritative_name()
+                                .with_start_time(start_time),
+                        )
                         .is_err()
                     {
                         // The receiver is gone, which means the worker has
@@ -420,6 +531,110 @@ impl Drop for NetlinkMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_input_filter_encodes_listen_and_exec_comm_mask() {
+        let bytes = proc_input_filter_payload();
+        assert_eq!(bytes.len(), 8);
+        let op = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        let mask = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(op, libc::PROC_CN_MCAST_LISTEN);
+        assert_eq!(mask, libc::PROC_EVENT_EXEC | libc::PROC_EVENT_COMM);
+    }
+
+    #[test]
+    fn kernel_release_parser_handles_distro_suffixes() {
+        assert_eq!(parse_kernel_release("6.6.0"), Some((6, 6)));
+        assert_eq!(parse_kernel_release("6.12.4-arch1-1"), Some((6, 12)));
+        assert_eq!(parse_kernel_release("5.15.100+deb12u1"), Some((5, 15)));
+        assert_eq!(parse_kernel_release("invalid"), None);
+    }
+
+    #[test]
+    fn fork_exec_event_reaches_worker_when_privileged() {
+        let Ok(mut monitor) = NetlinkMonitor::new() else {
+            eprintln!("skipping netlink e2e test: connector socket unavailable or unprivileged");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_thread = Arc::clone(&shutdown);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            let _ = monitor.listen(tx, shutdown_thread, move || {
+                let _ = ready_tx.send(());
+            });
+        });
+
+        let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+        let child = std::process::Command::new("/bin/true")
+            .spawn()
+            .expect("spawn /bin/true");
+        let child_pid = child.id() as i32;
+        let _ = child.wait_with_output();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_child = false;
+        while Instant::now() < deadline {
+            if let Ok(proc_event) = rx.recv_timeout(Duration::from_millis(100))
+                && proc_event.identity.pid.0 == child_pid
+            {
+                saw_child = true;
+                break;
+            }
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(
+            saw_child,
+            "netlink must deliver the exec event for pid {child_pid}"
+        );
+    }
+
+    /// The listener passes `spare_capacity(&mut event_list)` to `epoll::wait`.
+    /// Passing `&mut event_list` instead compiles just as happily but hands the
+    /// kernel the vector's *length* (zero for `Vec::with_capacity`) as
+    /// `maxevents`, which `epoll_wait` rejects with `EINVAL`. This test pins the
+    /// shape of the call that actually works, without needing a netlink socket.
+    #[test]
+    fn epoll_wait_accepts_the_buffers_spare_capacity() {
+        use rustix::event::epoll;
+
+        let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC).expect("an epoll fd");
+        let mut events: Vec<epoll::Event> = Vec::with_capacity(16);
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+
+        let ready = wait_for_events(&epoll_fd, &mut events, &timeout)
+            .expect("maxevents must be greater than zero");
+        assert_eq!(ready, 0, "nothing is registered on this epoll fd");
+        assert!(events.is_empty(), "no events were delivered");
+
+        // The shape that used to be used is the regression this guards.
+        let mut empty: Vec<epoll::Event> = Vec::with_capacity(16);
+        assert_eq!(
+            epoll::wait(&epoll_fd, &mut empty, Some(&timeout)).unwrap_err(),
+            Errno::INVAL,
+            "a zero-length buffer is not a valid epoll_wait buffer"
+        );
+    }
+
+    #[test]
+    fn a_recycled_pid_with_the_same_name_is_reported_again() {
+        let mut reported = ReportedNames::new();
+        assert!(reported.should_report(42, "sh", Some(1)));
+        assert!(
+            !reported.should_report(42, "sh", Some(1)),
+            "the same process/name pair is a duplicate"
+        );
+        assert!(
+            reported.should_report(42, "sh", Some(2)),
+            "a new process under the same pid must be tuned"
+        );
+    }
 
     /// The `Fork` event is not worth a `/proc` read, and this is why: at `Fork`
     /// time the child has not run `execve`, so its `mm` is still the parent's
@@ -558,15 +773,15 @@ mod tests {
         let mut reported = ReportedNames::new();
 
         assert!(
-            reported.should_report(1, "sh"),
+            reported.should_report(1, "sh", None),
             "fork, under the parent's name"
         );
         assert!(
-            reported.should_report(1, "vim"),
+            reported.should_report(1, "vim", None),
             "exec, under the process' own name"
         );
         assert!(
-            !reported.should_report(1, "vim"),
+            !reported.should_report(1, "vim", None),
             "the comm the kernel emits after an execve resolves to the same \
              name and is a repeat"
         );
@@ -601,7 +816,7 @@ mod tests {
                 continue;
             };
             reads.push(pid);
-            if reported.should_report(pid, name) {
+            if reported.should_report(pid, name, None) {
                 handed_to_worker.push((*name).to_owned());
             }
         }
@@ -728,9 +943,9 @@ mod tests {
     #[test]
     fn an_unchanged_name_is_never_reported_twice() {
         let mut reported = ReportedNames::new();
-        assert!(reported.should_report(7, "kworker"));
+        assert!(reported.should_report(7, "kworker", None));
         for _ in 0..100 {
-            assert!(!reported.should_report(7, "kworker"));
+            assert!(!reported.should_report(7, "kworker", None));
         }
     }
 
@@ -738,12 +953,12 @@ mod tests {
     #[test]
     fn different_pids_do_not_suppress_each_other() {
         let mut reported = ReportedNames::new();
-        assert!(reported.should_report(100, "sh"));
-        assert!(reported.should_report(200, "sh"));
-        assert!(reported.should_report(100, "sleep"));
-        assert!(reported.should_report(200, "sleep"));
-        assert!(!reported.should_report(100, "sleep"));
-        assert!(!reported.should_report(200, "sleep"));
+        assert!(reported.should_report(100, "sh", None));
+        assert!(reported.should_report(200, "sh", None));
+        assert!(reported.should_report(100, "sleep", None));
+        assert!(reported.should_report(200, "sleep", None));
+        assert!(!reported.should_report(100, "sleep", None));
+        assert!(!reported.should_report(200, "sleep", None));
     }
 
     /// A pid is reused by a new process. If the entry has already been evicted
@@ -762,14 +977,14 @@ mod tests {
     #[test]
     fn eviction_lets_a_recycled_pid_be_reported_again() {
         let mut reported = ReportedNames::new();
-        assert!(reported.should_report(1, "sh"));
+        assert!(reported.should_report(1, "sh", None));
 
         for pid in 2..=(REPORTED_NAMES_CAPACITY as i32 + 8) {
-            assert!(reported.should_report(pid, "sh"));
+            assert!(reported.should_report(pid, "sh", None));
         }
 
         assert!(
-            reported.should_report(1, "sh"),
+            reported.should_report(1, "sh", None),
             "pid 1 fell out of the cache, so its next sighting is a first sighting"
         );
     }
@@ -785,35 +1000,35 @@ fn an_absurdly_long_name_does_not_grow_the_cache() {
 
     // 128 KiB is `MAX_ARG_STRLEN`, the most a process can put in `argv[0]`.
     let huge = "z".repeat(128 * 1024);
-    assert!(reported.should_report(1, &huge));
+    assert!(reported.should_report(1, &huge, None));
 
     // The point is not the name, it is that two absurd names are still told apart
     // and that a short name is not confused with a long one — a filter that
     // stored a truncated prefix would fail the second half of this.
     assert!(
-        !reported.should_report(1, &huge),
+        !reported.should_report(1, &huge, None),
         "the same absurd name is a repeat"
     );
     assert!(
-        reported.should_report(1, &("z".repeat(128 * 1024 - 1) + "y")),
+        reported.should_report(1, &("z".repeat(128 * 1024 - 1) + "y"), None),
         "a different name of nearly the same length is not a repeat"
     );
     assert!(
-        reported.should_report(2, "sh"),
+        reported.should_report(2, "sh", None),
         "a short name is not confused with a long one"
     );
     assert!(
-        !reported.should_report(2, "sh"),
+        !reported.should_report(2, "sh", None),
         "and is still de-duplicated normally"
     );
 }
 
 #[test]
-fn the_identity_is_sixteen_bytes_regardless_of_the_name() {
+fn the_identity_has_a_fixed_size_regardless_of_the_name() {
     assert_eq!(
         std::mem::size_of::<Identity>(),
-        16,
-        "a fixed-size identity is what bounds the cache"
+        32,
+        "name digest plus an Option<u64> start time: a fixed size bounds the cache"
     );
 }
 
@@ -843,17 +1058,16 @@ mod recv_classification {
             classify_recv_error(&socket_error(Errno::AGAIN)),
             RecvFailure::Drained
         );
+        assert_eq!(
+            classify_recv_error(&socket_error(Errno::INTR)),
+            RecvFailure::Drained,
+            "a signal must not tear down the listener"
+        );
     }
 
     #[test]
     fn everything_else_is_fatal() {
-        for e in [
-            Errno::INTR,
-            Errno::BADF,
-            Errno::CONNREFUSED,
-            Errno::PERM,
-            Errno::PIPE,
-        ] {
+        for e in [Errno::BADF, Errno::CONNREFUSED, Errno::PERM, Errno::PIPE] {
             assert_eq!(
                 classify_recv_error(&socket_error(e)),
                 RecvFailure::Fatal,

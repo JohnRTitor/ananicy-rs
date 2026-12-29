@@ -1,6 +1,11 @@
 #[cfg(not(any(feature = "bpf", feature = "netlink")))]
 compile_error!("At least one event source feature ('bpf' or 'netlink') must be enabled.");
 
+/// Serializes binary-level tests that replace the process-global cgroup manager
+/// or swap rule/config state. Two different locks here used to let them race.
+#[cfg(test)]
+pub(crate) static TEST_CGROUP_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use {
     ananicy_core::{process::Process, rules::SharedRules},
     ananicy_platform::LinuxPlatform,
@@ -142,6 +147,19 @@ fn main() {
     let platform = Arc::new(LinuxPlatform::new());
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
+    if args.manual_scanning {
+        info!(
+            "Manual scanning flag set; lowering Ananicy nice value to 19 \
+             (periodic refresh runs regardless)."
+        );
+        // The main thread's TID is its PID. An empty slice would make
+        // set_priority iterate nothing and return Ok without a syscall.
+        // Run before spawning daemon threads so they inherit the nice value.
+        let pid = id() as i32;
+        let _ = ananicy_platform::priority::set_priority(pid, &[pid], 19);
+        info!("Checking frequency set to {}", config.get().check_freq);
+    }
+
     if let Err(e) = signals::install(
         signals::Reload::new(
             config.clone(),
@@ -151,7 +169,6 @@ fn main() {
             log_reload_handle,
             log_level_override,
         ),
-        is_systemd,
         shutdown_flag.clone(),
         tx.clone(),
     ) {
@@ -160,13 +177,8 @@ fn main() {
             "Without them `systemctl reload` would terminate this daemon, and a \
              stop would skip the clean shutdown. Refusing to start."
         );
+        ipc::unlink_singleton();
         exit(1);
-    }
-
-    if args.manual_scanning {
-        info!("Manual scanning enabled! Increasing Ananicy Nice value to prevent lag.");
-        let _ = ananicy_platform::priority::set_priority(id() as i32, &[], 19);
-        info!("Checking frequency set to {}", config.get().check_freq);
     }
 
     // Every exit path above this line leaves the machine as it was; from here on

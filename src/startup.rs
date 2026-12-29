@@ -56,6 +56,7 @@ pub(crate) fn effective_log_level(
         .unwrap_or_else(|| tracing::Level::from(config_level))
 }
 
+#[cfg_attr(not(feature = "systemd"), allow(unused_variables))]
 pub(crate) fn init_logging(
     config_level: LogLevel,
     verbose: bool,
@@ -179,6 +180,10 @@ pub(crate) fn log_config(
         info!(
             "Config apply_cpu_weight_from_nice: {}",
             snap.apply_cpu_weight_from_nice
+        );
+        info!(
+            "Config foreign_cgroup_cpu_weight_policy: {}",
+            snap.foreign_cgroup_cpu_weight_policy
         );
         info!("Config x3d_mode: {}", snap.x3d_mode);
         info!("Config loglevel: {}", snap.loglevel);

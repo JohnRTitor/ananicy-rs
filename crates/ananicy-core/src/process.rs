@@ -27,6 +27,13 @@ pub struct Process {
     /// to get the full name, which is necessary for BPF events that only provide a 16-byte truncated name.
     /// If true, the worker skips this redundant I/O, optimizing performance for `netlink` and `procfs` events.
     pub name_is_authoritative: bool,
+
+    /// The event source's view of `/proc/<pid>/stat` field 22, used to detect
+    /// that the pid was recycled between the event and rule application.
+    /// `None` means the source had no start time (for example a BPF event, or a
+    /// failed `/proc` read); tuning proceeds without the recheck rather than
+    /// leaving every such event untouched.
+    pub start_time: Option<u64>,
 }
 
 impl Process {
@@ -36,7 +43,14 @@ impl Process {
             name,
             delta_us: None,
             name_is_authoritative: false,
+            start_time: None,
         }
+    }
+
+    /// Attaches the process start time observed at event time.
+    pub fn with_start_time(mut self, start_time: Option<u64>) -> Self {
+        self.start_time = start_time;
+        self
     }
 
     /// Marks the process name as authoritative (fully resolved by the event source).

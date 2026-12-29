@@ -122,13 +122,28 @@ fn v2_has_cpu_controller(mount_point: &Path) -> bool {
         mount_point.display(),
         controllers
     );
-    // `cpu.max` is what a `.cgroups` rule writes. A root whose `cpu` controller
-    // exists but whose `cpu.max` does not is a kernel or configuration this
-    // daemon cannot do anything useful with, so it is not a match.
+    // A usable root must expose both the controller list and a process list;
+    // the root itself has no `cpu.max`, so that file cannot be the probe here.
     has_cpu && mount_point.join("cgroup.procs").exists()
 }
 
+/// Linux `CGROUP2_SUPER_MAGIC` from `linux/magic.h`.
+pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// Verifies that `mount_point` is actually backed by cgroup2fs via `statfs`.
+pub fn is_cgroup2_fs(mount_point: &Path) -> bool {
+    rustix::fs::statfs(mount_point).is_ok_and(|stat| stat.f_type == CGROUP2_SUPER_MAGIC)
+}
+
 pub fn parse_cgroups_from_str(content: &str, info: &mut CgroupInfo) {
+    parse_cgroups_from_str_with(content, info, |_| true);
+}
+
+pub fn parse_cgroups_from_str_with(
+    content: &str,
+    info: &mut CgroupInfo,
+    verify_v2_fs: impl Fn(&Path) -> bool,
+) {
     for line in content.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 3 {
@@ -137,8 +152,23 @@ pub fn parse_cgroups_from_str(content: &str, info: &mut CgroupInfo) {
 
         let fs_type = parts[2];
         let mount_point = PathBuf::from(parts[1]);
+        // A read-only cgroup2 mount passes the controller probe but cannot be
+        // written to. Prefer a later writable mount (a bind mount of the
+        // delegated subtree, for example) instead of selecting the first one.
+        let options = parts.get(3).copied().unwrap_or("");
+        if options.split(',').any(|option| option == "ro") {
+            trace!("Skipping read-only mount at {}", mount_point.display());
+            continue;
+        }
 
         if fs_type == "cgroup2" {
+            if !verify_v2_fs(&mount_point) {
+                trace!(
+                    "Skipping non-cgroup2 filesystem at {}",
+                    mount_point.display()
+                );
+                continue;
+            }
             if !v2_has_cpu_controller(&mount_point) {
                 continue;
             }
@@ -177,7 +207,7 @@ pub fn get_cgroup_info() -> CgroupInfo {
 
     // `/proc/self/mounts` is a pseudo-file; do not rely on metadata/file size before reading it.
     if let Ok(content) = fs::read_to_string("/proc/self/mounts") {
-        parse_cgroups_from_str(&content, &mut info);
+        parse_cgroups_from_str_with(&content, &mut info, is_cgroup2_fs);
     }
 
     // Publish only if nothing else has in the meantime.

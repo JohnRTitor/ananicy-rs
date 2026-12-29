@@ -10,7 +10,7 @@
 
 use {
     ananicy_core::{
-        config::{Config, ConfigSnapshot},
+        config::{Config, ConfigSnapshot, ForeignCpuWeightPolicy},
         cpuset::CpuSet,
         process::Process,
         rules::{Rules, SharedRules},
@@ -135,6 +135,8 @@ pub struct FakePlatform {
     /// cgroup) holds. Settable from `&self` so a test can flip it between events.
     bandwidth_limited_cgroup: Arc<AtomicBool>,
     tids: Option<Vec<i32>>,
+    /// What the platform currently reports as `/proc/<pid>/stat` field 22.
+    start_time: Option<u64>,
     max_cores: u32,
     failures: Mutex<HashMap<&'static str, PlatformError>>,
     calls: Mutex<Vec<Call>>,
@@ -161,6 +163,7 @@ impl FakePlatform {
             cfs_after_set_sched: Arc::new(AtomicBool::new(false)),
             bandwidth_limited_cgroup: Arc::new(AtomicBool::new(false)),
             tids: None,
+            start_time: None,
             max_cores: 8,
             failures: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
@@ -239,6 +242,11 @@ impl FakePlatform {
         self
     }
 
+    pub fn with_start_time(mut self, start_time: u64) -> Self {
+        self.start_time = Some(start_time);
+        self
+    }
+
     /// Makes the named operation fail with `error` on every call.
     pub fn failing(self, operation: &'static str, error: PlatformError) -> Self {
         self.failures.lock().unwrap().insert(operation, error);
@@ -293,6 +301,10 @@ impl CloneError for PlatformError {
             PlatformError::Skipped(message) => PlatformError::Skipped(message.clone()),
             PlatformError::Unsupported => PlatformError::Unsupported,
             PlatformError::InvalidCpuset(message) => PlatformError::InvalidCpuset(message.clone()),
+            PlatformError::Cgroup { kind, errno } => PlatformError::Cgroup {
+                kind: *kind,
+                errno: *errno,
+            },
             PlatformError::Io(error) => {
                 PlatformError::Io(std::io::Error::new(error.kind(), error.to_string()))
             }
@@ -327,7 +339,7 @@ impl PlatformActions for FakePlatform {
     }
 
     fn get_start_time(&self, _pid: i32) -> Option<u64> {
-        Some(1)
+        self.start_time
     }
 
     fn get_process_name(&self, _pid: i32) -> String {
@@ -395,7 +407,13 @@ impl PlatformActions for FakePlatform {
         result
     }
 
-    fn set_io_priority(&self, _pid: i32, ioclass: &str, ionice: i32) -> Result<(), PlatformError> {
+    fn set_io_priority(
+        &self,
+        _pid: i32,
+        _tids: &[i32],
+        ioclass: &str,
+        ionice: i32,
+    ) -> Result<(), PlatformError> {
         self.record(
             "set_io_priority",
             Call::SetIoPriority {
@@ -423,7 +441,12 @@ impl PlatformActions for FakePlatform {
         )
     }
 
-    fn set_cpu_weight(&self, _pid: i32, weight: u32) -> Result<(), PlatformError> {
+    fn set_cpu_weight(
+        &self,
+        _pid: i32,
+        weight: u32,
+        _policy: ForeignCpuWeightPolicy,
+    ) -> Result<(), PlatformError> {
         self.record("set_cpu_weight", Call::SetCpuWeight { weight })
     }
 

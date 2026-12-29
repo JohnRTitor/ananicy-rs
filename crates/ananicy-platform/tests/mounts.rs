@@ -41,6 +41,13 @@ fn mount_line(device: &str, mount_point: &Path, fs_type: &str) -> String {
     )
 }
 
+fn read_only_mount_line(mount_point: &Path) -> String {
+    format!(
+        "cgroup2 {} cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n",
+        mount_point.display()
+    )
+}
+
 #[test]
 fn an_empty_mount_table_yields_no_cgroup() {
     let mut info = empty_info();
@@ -115,6 +122,48 @@ fn a_cgroup_v1_mount_without_controller_directories_is_ignored() {
     parse_cgroups_from_str(&mount_line("none", &mount_point, "cgroup"), &mut info);
 
     assert_eq!(info.version, CgroupVersion::None);
+}
+
+/// A read-only cgroup2 mount passes the controller probe but cannot be
+/// written to. Detection must skip it and prefer a later writable candidate.
+#[test]
+fn a_read_only_cgroup2_mount_is_skipped_in_favour_of_a_writable_one() {
+    let ro = tempfile::tempdir().unwrap();
+    std::fs::write(ro.path().join("cgroup.controllers"), "cpu\n").unwrap();
+    std::fs::write(ro.path().join("cgroup.procs"), "").unwrap();
+    let rw = tempfile::tempdir().unwrap();
+    std::fs::write(rw.path().join("cgroup.controllers"), "cpu\n").unwrap();
+    std::fs::write(rw.path().join("cgroup.procs"), "").unwrap();
+
+    let table = format!(
+        "{}{}",
+        read_only_mount_line(ro.path()),
+        mount_line("cgroup2", rw.path(), "cgroup2")
+    );
+    let mut info = empty_info();
+    parse_cgroups_from_str(&table, &mut info);
+    assert_eq!(info.version, CgroupVersion::V2);
+    assert_eq!(info.mount_point, rw.path(), "the writable mount must win");
+}
+
+#[test]
+fn a_non_cgroup2_filesystem_magic_is_skipped() {
+    let fake = tempfile::tempdir().unwrap();
+    std::fs::write(fake.path().join("cgroup.controllers"), "cpu\n").unwrap();
+    std::fs::write(fake.path().join("cgroup.procs"), "").unwrap();
+    let real = tempfile::tempdir().unwrap();
+    std::fs::write(real.path().join("cgroup.controllers"), "cpu\n").unwrap();
+    std::fs::write(real.path().join("cgroup.procs"), "").unwrap();
+
+    let table = format!(
+        "{}{}",
+        mount_line("cgroup2", fake.path(), "cgroup2"),
+        mount_line("cgroup2", real.path(), "cgroup2")
+    );
+    let mut info = empty_info();
+    ananicy_platform::mounts::parse_cgroups_from_str_with(&table, &mut info, |p| p == real.path());
+    assert_eq!(info.version, CgroupVersion::V2);
+    assert_eq!(info.mount_point, real.path());
 }
 
 /// A `cgroup2` mount point is recognised from its own `cgroup.controllers` and

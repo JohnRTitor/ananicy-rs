@@ -1,3 +1,4 @@
+use ananicy_core::worker::CgroupFailureKind;
 use std::{error::Error, fmt, io, path::PathBuf};
 
 pub mod manager;
@@ -30,11 +31,43 @@ pub struct CgroupInfo {
 pub enum CgroupError {
     InvalidName(String),
     Foreign,
+    ProtectedPid(i32),
     NotFound,
     NoController,
     Busy,
     Gone,
     Io(io::Error),
+}
+
+impl CgroupError {
+    /// Converts this error into the platform-independent core classification.
+    pub fn kind(&self) -> CgroupFailureKind {
+        match self {
+            Self::InvalidName(_) => CgroupFailureKind::InvalidName,
+            Self::Foreign => CgroupFailureKind::Foreign,
+            Self::ProtectedPid(_) => CgroupFailureKind::ProtectedPid,
+            Self::NotFound => CgroupFailureKind::NotFound,
+            Self::NoController => CgroupFailureKind::NoController,
+            Self::Busy => CgroupFailureKind::Busy,
+            Self::Gone => CgroupFailureKind::Gone,
+            Self::Io(e) => match e.raw_os_error() {
+                Some(libc::EACCES | libc::EPERM) => CgroupFailureKind::PermissionDenied,
+                Some(libc::EBUSY) => CgroupFailureKind::Busy,
+                Some(libc::ESRCH) => CgroupFailureKind::Gone,
+                _ if e.kind() == io::ErrorKind::NotFound => CgroupFailureKind::NotFound,
+                _ => CgroupFailureKind::Io,
+            },
+        }
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::Io(e) => e.raw_os_error(),
+            Self::Busy => Some(libc::EBUSY),
+            Self::Gone => Some(libc::ESRCH),
+            _ => None,
+        }
+    }
 }
 
 /// The result type of every fallible cgroup operation.
@@ -45,6 +78,7 @@ impl fmt::Display for CgroupError {
         match self {
             Self::InvalidName(name) => write!(f, "invalid cgroup name: {name}"),
             Self::Foreign => write!(f, "target is outside the delegated cgroup"),
+            Self::ProtectedPid(pid) => write!(f, "refusing to modify protected pid {pid}"),
             Self::NotFound => write!(f, "cgroup or control file not found"),
             Self::NoController => write!(f, "no cgroup hierarchy or controller available"),
             Self::Busy => write!(f, "cgroup is busy (EBUSY)"),

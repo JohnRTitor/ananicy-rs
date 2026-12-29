@@ -211,7 +211,7 @@ fn a_cpuset_alias_is_resolved_before_the_affinity_call() {
         r#"{"name":"worker-test","cpuset":"big-cores"}"#,
         FakePlatform::new().with_max_cores(8),
         aliases(&[("big-cores", "4-7")]),
-        ananicy_core::types::Pid(1),
+        ananicy_core::types::Pid(42),
         "worker-test",
     );
 
@@ -453,8 +453,8 @@ fn a_realtime_process_is_not_moved_into_a_rule_cgroup() {
     // changed. The rule's cgroup is therefore skipped, which is the workaround
     // working rather than a failure — the reference logs at debug and still
     // reports the rule as applied, and this daemon no longer warns on every
-    // realtime process on every cgroup-v2 host. The separate workaround still
-    // moves the process to the hierarchy root.
+    // realtime process on every cgroup-v2 host. The workaround only skips the
+    // rule's cgroup and gates the bandwidth-limit warning; there is no root move.
     let run = run_worker(
         all_attributes_enabled(),
         r#"{"name":"worker-test","nice":1,"cgroup":"lowlatency"}"#,
@@ -856,7 +856,7 @@ fn an_empty_cpuset_alias_is_a_skip_and_not_a_partial_failure() {
         r#"{"name":"worker-test","nice":1,"cpuset":"little-cores"}"#,
         FakePlatform::new(),
         aliases(&[("little-cores", "")]),
-        ananicy_core::types::Pid(1),
+        ananicy_core::types::Pid(42),
         "worker-test",
     );
 
@@ -889,32 +889,75 @@ fn an_empty_cpuset_alias_is_a_skip_and_not_a_partial_failure() {
 /// gets an infinity from `powi`, which saturates to `u32::MAX` and clamps to
 /// `cpu.weight = 10000`. Neither is worth having, and only a hostile or
 /// mistyped rule file reaches it.
+/// Out-of-range numeric rule attributes are rejected per-attribute at rule load
+/// without dropping valid sibling attributes in the same rule.
 #[test]
-fn an_extreme_nice_value_does_not_overflow_the_cpu_weight_mirror() {
-    for nice in ["-2147483648", "-9223372036854775808", "2147483647"] {
+fn out_of_range_numeric_attributes_are_rejected_without_dropping_siblings() {
+    for nice in [
+        "-2147483648",
+        "-21",
+        "20",
+        "2147483647",
+        "-9223372036854775808",
+        "9223372036854775808",
+    ] {
         let run = run_worker(
-            ConfigSnapshot {
-                apply_latnice: false,
-                ..all_attributes_enabled()
-            },
-            &format!(r#"{{"name":"worker-test","nice":{nice}}}"#),
+            all_attributes_enabled(),
+            &format!(r#"{{"name":"worker-test","nice":{nice},"oom_score_adj":100}}"#),
             FakePlatform::cgroup_v2(),
         );
-
-        let weight = run
-            .platform
-            .calls()
-            .into_iter()
-            .find_map(|call| match call {
-                Call::SetCpuWeight { weight } => Some(weight),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no cpu.weight was written for nice = {nice}"));
+        let calls = run.platform.calls();
         assert!(
-            (1..=10000).contains(&weight),
-            "nice = {nice} produced a cpu.weight of {weight}, outside the kernel's 1..=10000"
+            !calls
+                .iter()
+                .any(|c| matches!(c, Call::SetPriority { .. } | Call::SetCpuWeight { .. })),
+            "out-of-range nice={nice} must be rejected: {calls:?}"
+        );
+        assert!(
+            calls.contains(&Call::SetOomScoreAdj { value: 100 }),
+            "valid sibling attribute must still apply when nice={nice} is rejected: {calls:?}"
         );
     }
+
+    // Check rtprio (1..=99), ionice (0..=7), latency_nice (-20..=19), oom_score_adj (-1000..=1000)
+    let run = run_worker(
+        all_attributes_enabled(),
+        r#"{"name":"worker-test","rtprio":0,"sched":"fifo","ionice":8,"ioclass":"best-effort","latency_nice":20,"oom_score_adj":1001,"nice":5}"#,
+        FakePlatform::new(),
+    );
+    let calls = run.platform.calls();
+    assert!(calls.contains(&Call::SetPriority { nice: 5 }));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::SetLatencyNice { .. }))
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::SetOomScoreAdj { .. }))
+    );
+    assert!(calls.contains(&Call::SetIoPriority {
+        ioclass: "best-effort".to_string(),
+        ionice: 0,
+    }));
+}
+
+#[test]
+fn oversized_cgroup_rule_names_are_rejected_at_load() {
+    use ananicy_core::{config::Config, rules::Rules};
+    let config = Arc::new(Config::new(ConfigSnapshot::default()));
+    let mut rules = Rules::new(config);
+    let too_long_component = "a".repeat(256);
+    assert!(!rules.load_rule_from_string(&format!(r#"{{"cgroup":"{too_long_component}"}}"#)));
+    let valid_nested = format!("{}/{}", "a".repeat(200), "b".repeat(200));
+    assert!(rules.load_rule_from_string(&format!(r#"{{"cgroup":"{valid_nested}"}}"#)));
+    assert!(rules.load_rule_from_string(&format!(
+        r#"{{"name":"app","nice":3,"cgroup":"{too_long_component}"}}"#
+    )));
+    let rule = rules.get_rule("app").expect("rule loads without cgroup");
+    assert_eq!(rule.nice(), Some(3));
+    assert_eq!(rule.cgroup(), None);
 }
 
 /// Feeds several processes to one worker, so state the worker keeps between
@@ -1125,5 +1168,176 @@ fn no_bandwidth_warning_is_emitted_without_a_limit() {
         !events.contains(tracing::Level::WARN, "bandwidth-limited cgroup"),
         "an unlimited cgroup is not the Q2 condition: {:?}",
         events.all()
+    );
+}
+
+/// Benchmark mode sets the shutdown flag without delivering a signal, so the
+/// sender stays alive. A worker blocked on `recv()` never noticed and the
+/// monitor's `join` hung forever; the flag must stop it on its own.
+#[test]
+fn the_shutdown_flag_stops_the_worker_with_an_open_channel() {
+    use {
+        ananicy_core::{
+            config::{Config, ConfigSnapshot},
+            process::Process,
+            rules::{Rules, SharedRules},
+            worker::Worker,
+        },
+        std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            thread,
+            time::Duration,
+        },
+    };
+
+    let config = Arc::new(Config::new(ConfigSnapshot::default()));
+    let rules = SharedRules::new(Rules::new(config.clone()));
+    let (tx, rx) = mpsc::channel::<Process>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker = Worker::new(
+        config,
+        rules,
+        Arc::new(FakePlatform::new()),
+        HashMap::new(),
+        rx,
+        None,
+        shutdown.clone(),
+    );
+    let handle = worker.start().expect("the worker thread must spawn");
+
+    // Give the worker time to reach the receive loop, then stop it without
+    // closing the channel: `tx` is deliberately kept alive until after join.
+    thread::sleep(Duration::from_millis(50));
+    shutdown.store(true, Ordering::SeqCst);
+    let (count, _) = handle.join().expect("the worker returns on the flag");
+    assert_eq!(count, 0, "no events were sent");
+    drop(tx);
+}
+
+#[test]
+fn pid_one_is_never_tuned() {
+    use {
+        ananicy_core::{
+            config::{Config, ConfigSnapshot},
+            process::Process,
+            rules::{Rules, SharedRules},
+            worker::Worker,
+        },
+        std::sync::{atomic::AtomicBool, mpsc},
+    };
+
+    let config = Arc::new(Config::new(ConfigSnapshot::default()));
+    let mut rules = Rules::new(config.clone());
+    assert!(rules.load_rule_from_string(r#"{"name":"init","nice":-20}"#));
+    let (tx, rx) = mpsc::channel();
+    tx.send(
+        Process::new(ananicy_core::types::Pid(1), "init".to_string()).with_authoritative_name(),
+    )
+    .unwrap();
+    drop(tx);
+
+    let platform = Arc::new(FakePlatform::new());
+    let (count, _) = Worker::new(
+        config,
+        SharedRules::new(rules),
+        platform.clone(),
+        HashMap::new(),
+        rx,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .work_loop();
+    assert_eq!(count, 1);
+    assert!(
+        platform.calls().is_empty(),
+        "PID 1 is init and must be left alone"
+    );
+}
+
+#[test]
+fn a_matching_start_time_is_still_tuned() {
+    use {
+        ananicy_core::{
+            config::{Config, ConfigSnapshot},
+            process::Process,
+            rules::{Rules, SharedRules},
+            worker::Worker,
+        },
+        std::sync::{atomic::AtomicBool, mpsc},
+    };
+
+    let config = Arc::new(Config::new(ConfigSnapshot::default()));
+    let mut rules = Rules::new(config.clone());
+    assert!(rules.load_rule_from_string(r#"{"name":"live","nice":5}"#));
+    let (tx, rx) = mpsc::channel();
+    tx.send(
+        Process::new(ananicy_core::types::Pid(42), "live".to_string())
+            .with_authoritative_name()
+            .with_start_time(Some(1)),
+    )
+    .unwrap();
+    drop(tx);
+
+    let platform = Arc::new(FakePlatform::new().with_start_time(1));
+    Worker::new(
+        config,
+        SharedRules::new(rules),
+        platform.clone(),
+        HashMap::new(),
+        rx,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .work_loop();
+    assert!(
+        platform.calls().contains(&Call::SetPriority { nice: 5 }),
+        "a live process must not be skipped by the recycling guard"
+    );
+}
+
+/// An exec event can be queued while the pid is recycled. The start time
+/// captured at event time must be rechecked before any tuning happens.
+#[test]
+fn a_recycled_pid_is_not_tuned() {
+    use {
+        ananicy_core::{
+            config::{Config, ConfigSnapshot},
+            process::Process,
+            rules::{Rules, SharedRules},
+            worker::Worker,
+        },
+        std::sync::{atomic::AtomicBool, mpsc},
+    };
+
+    let config = Arc::new(Config::new(ConfigSnapshot::default()));
+    let mut rules = Rules::new(config.clone());
+    assert!(rules.load_rule_from_string(r#"{"name":"recycled","nice":-5}"#));
+    let (tx, rx) = mpsc::channel();
+    tx.send(
+        Process::new(ananicy_core::types::Pid(42), "recycled".to_string())
+            .with_authoritative_name()
+            .with_start_time(Some(1)),
+    )
+    .unwrap();
+    drop(tx);
+
+    let platform = Arc::new(FakePlatform::new().with_start_time(2));
+    let (count, _) = Worker::new(
+        config,
+        SharedRules::new(rules),
+        platform.clone(),
+        HashMap::new(),
+        rx,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .work_loop();
+    assert_eq!(count, 1, "the event was received, then rejected");
+    assert!(
+        platform.calls().is_empty(),
+        "no tuning may reach the new pid"
     );
 }

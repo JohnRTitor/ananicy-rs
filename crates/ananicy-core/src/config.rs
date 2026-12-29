@@ -72,6 +72,40 @@ impl Display for LogLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForeignCpuWeightPolicy {
+    /// Keep writing `cpu.weight` to foreign cgroups silently (root can write,
+    /// though systemd may overwrite the value on reload or property updates).
+    Allow,
+    /// Write `cpu.weight` best-effort and emit one warning per foreign cgroup
+    /// path explaining that systemd owns it and may overwrite the value.
+    #[default]
+    Warn,
+    /// Refuse to write `cpu.weight` outside the delegated cgroup subtree.
+    Skip,
+}
+
+impl ForeignCpuWeightPolicy {
+    fn parse_with_status(s: &str) -> (Self, bool) {
+        match s.to_lowercase().as_str() {
+            "allow" => (Self::Allow, true),
+            "warn" => (Self::Warn, true),
+            "skip" => (Self::Skip, true),
+            _ => (Self::Warn, false),
+        }
+    }
+}
+
+impl Display for ForeignCpuWeightPolicy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        match self {
+            Self::Allow => write!(f, "allow"),
+            Self::Warn => write!(f, "warn"),
+            Self::Skip => write!(f, "skip"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSnapshot {
     pub check_freq: u32,
@@ -93,6 +127,9 @@ pub struct ConfigSnapshot {
     /// process already belongs to. That write lands on a cgroup, not on a
     /// process, so it affects every other task in it; see the documentation.
     pub apply_cpu_weight_from_nice: bool,
+    /// Policy for the nice → `cpu.weight` mirror when the target cgroup is
+    /// outside the delegated v2 subtree (`allow`, `warn`, or `skip`).
+    pub foreign_cgroup_cpu_weight_policy: ForeignCpuWeightPolicy,
     pub cgroup_realtime_workaround: bool,
     pub x3d_mode: String,
     pub log_applied_rule: bool,
@@ -116,6 +153,7 @@ impl Default for ConfigSnapshot {
             apply_cgroups: true,
             apply_cpuset: true,
             apply_cpu_weight_from_nice: true,
+            foreign_cgroup_cpu_weight_policy: ForeignCpuWeightPolicy::default(),
             cgroup_realtime_workaround: true,
             x3d_mode: "auto".to_string(),
             log_applied_rule: false,
@@ -187,6 +225,16 @@ impl ConfigSnapshot {
                     "apply_cpu_weight_from_nice" => {
                         config.apply_cpu_weight_from_nice = value == "true"
                     }
+                    "foreign_cgroup_cpu_weight_policy" => {
+                        let (policy, valid) = ForeignCpuWeightPolicy::parse_with_status(value);
+                        config.foreign_cgroup_cpu_weight_policy = policy;
+                        if !valid {
+                            diagnostics.push(ConfigDiagnostic::Warn(format!(
+                                "Unknown foreign_cgroup_cpu_weight_policy '{}', falling back to warn",
+                                value
+                            )));
+                        }
+                    }
                     "cgroup_realtime_workaround" => {
                         config.cgroup_realtime_workaround = value == "true"
                     }
@@ -229,6 +277,7 @@ impl ConfigSnapshot {
             apply_cgroup={}\n\
             apply_cpuset={}\n\
             apply_cpu_weight_from_nice={}\n\
+            foreign_cgroup_cpu_weight_policy={}\n\
             x3d_mode={}\n\
             loglevel={}\n\
             check_freq={}\n\
@@ -246,6 +295,7 @@ impl ConfigSnapshot {
             self.apply_cgroups,
             self.apply_cpuset,
             self.apply_cpu_weight_from_nice,
+            self.foreign_cgroup_cpu_weight_policy,
             self.x3d_mode,
             self.loglevel,
             self.check_freq,
@@ -382,6 +432,10 @@ mod tests {
         assert!(config.apply_cgroups);
         assert!(config.apply_cpuset);
         assert!(config.apply_cpu_weight_from_nice);
+        assert_eq!(
+            config.foreign_cgroup_cpu_weight_policy,
+            ForeignCpuWeightPolicy::Warn
+        );
         assert!(config.cgroup_load);
         assert!(config.type_load);
         assert!(config.rule_load);

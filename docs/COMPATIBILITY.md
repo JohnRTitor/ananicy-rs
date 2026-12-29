@@ -27,7 +27,7 @@ adds, and what it deliberately does not reproduce — is in
 - Service integration is auto-detected; `--systemd` and `--no-systemd` force
   it either way.
 - Reload with `SIGUSR1`. It takes effect immediately and rebuilds rules, types
-  and cgroups as well as configuration; `check_freq` still needs a restart.
+  and cgroups as well as configuration; `check_freq` takes effect on reload, like the other configuration keys.
   Unlike the reference, a cgroup created by this run and no longer named by a
   `.cgroups` rule is reset to kernel defaults and removed if it is empty; this
   also happens on `SIGINT`/`SIGTERM`. Cgroups that are populated, outside the
@@ -78,8 +78,24 @@ require an edit to a rule:
   [Configuration](./CONFIGURATION.md#cgroups-v2-delegation-and-ownership).
 - On cgroup v2 an applied `nice` is mirrored into the process' current
   `cpu.weight`, which also reweights other tasks sharing that cgroup. Set
-  `apply_cpu_weight_from_nice = false` to keep `nice` only. The mirror is
-  skipped for realtime tasks, for which `cpu.weight` has no effect.
+  `apply_cpu_weight_from_nice = false` to keep `nice` only. Use
+  `foreign_cgroup_cpu_weight_policy = allow | warn | skip` (default `warn`) to
+  control writes outside the delegated subtree (`allow` only works without
+  systemd interference — systemd may still overwrite foreign `cpu.weight` on
+  reload or property updates). The mirror is skipped for realtime tasks, for
+  which `cpu.weight` has no effect.
+- Cgroups orphaned by a `SIGKILL`/crash are intentionally left behind (there is
+  no persistent ledger or startup sweep).
+- Process classification matches `name`, `name_regex`, and type inheritance
+  only; System76-style parent/cgroup conditions and libcgroup `cgrules` UID/GID
+  rules are out of scope.
+- `CPUQuota` percentages scale against **online CPUs** (matching `ananicy-cpp`
+  "percent of machine" semantics rather than affinity/quota-limited
+  `available_parallelism()`).
+- Out-of-range numeric rule attributes (`nice` `-20..=19`, `latency_nice`
+  `-20..=19`, `ionice` `0..=7`, `rtprio` `1..=99`, `oom_score_adj`
+  `-1000..=1000`) are rejected with a warning **per attribute** without
+  dropping valid sibling attributes in the same rule.
 - Real-time (`fifo`/`rr`) tasks stay in their existing cgroup: while
   `cgroup_realtime_workaround` is on, the `cgroup` attribute is skipped
   unconditionally for them on cgroup v2. Unlike `ananicy-cpp`, this daemon does
@@ -91,8 +107,9 @@ require an edit to a rule:
   quota a real restriction, and without it the warning is informational.
 - `CPUQuota: 0` is intentionally **not** inherited from `ananicy-cpp`. The
   reference would give the cgroup no CPU time at all; here the value is ignored
-  with a warning and the kernel's unlimited default is left in place. Quotas
-  above 100% are clamped to 100%, and values above `u32::MAX` for `CPUQuota` or
+  with a warning and the kernel's unlimited default is left in place.
+  `CPUWeight: 0` is likewise ignored with a warning (it would clamp to 1). Values above 100% are
+  clamped to 100%, and values above `u32::MAX` for `CPUQuota` or
   `CPUWeight` are ignored with a warning rather than truncated.
 - A `.cgroups` entry removed on `SIGUSR1` reload is cleaned up: a cgroup created
   by this run has its settings reset to kernel defaults and is removed if it is

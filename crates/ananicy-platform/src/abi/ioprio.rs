@@ -12,7 +12,9 @@ pub const IOPRIO_WHO_PROCESS: i32 = 1;
 
 #[inline]
 pub const fn ioprio_prio_value(class: i32, data: i32) -> i32 {
-    (class << IOPRIO_CLASS_SHIFT) | data
+    // Unmasked data bleeds into the class bits: a malformed rule asking for
+    // ionice 8192 would silently select a different I/O class.
+    (class << IOPRIO_CLASS_SHIFT) | (data & IOPRIO_PRIO_MASK)
 }
 
 /// Whether a class is one a task can actually hold.
@@ -52,5 +54,19 @@ pub fn ioprio_get(which: i32, who: i32) -> io::Result<i32> {
         Err(io::Error::last_os_error())
     } else {
         Ok(ret as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_priority_data_cannot_bleed_into_the_class_bits() {
+        assert_eq!(ioprio_prio_value(IOPRIO_CLASS_IDLE, 3), (3 << 13) | 3);
+        assert_eq!(
+            ioprio_prio_value(IOPRIO_CLASS_IDLE, i32::MAX),
+            (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) | IOPRIO_PRIO_MASK
+        );
     }
 }

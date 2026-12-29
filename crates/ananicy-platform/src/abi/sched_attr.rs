@@ -20,7 +20,14 @@ pub const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
 pub const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
 pub const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
 
-#[repr(C)]
+/// `#[repr(C, packed)]` is required, not cosmetic. With plain `#[repr(C)]` the
+/// struct is 64 bytes: `sched_latency_nice` ends at offset 60 and 8-byte
+/// alignment adds four tail padding bytes. The kernel copies `attr.size` bytes
+/// from userspace and rejects nonzero bytes beyond the size of *its* struct
+/// with `E2BIG`; Rust does not promise that padding is zero. The upstream daemon
+/// declares this struct `[[gnu::packed]]` at exactly 60 bytes. Packing removes
+/// the padding entirely, and `Default` then zeroes every byte that is sent.
+#[repr(C, packed)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct sched_attr {
     pub size: u32,
@@ -90,6 +97,33 @@ pub fn sched_getattr(pid: i32, attr: &mut sched_attr, size: u32, flags: u32) -> 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    /// The kernel ABI is 60 bytes, with `sched_latency_nice` at offset 56. A
+    /// plain `#[repr(C)]` struct is 64 bytes with four tail padding bytes that
+    /// Rust does not promise to zero, and the kernel rejects nonzero excess
+    /// bytes with `E2BIG`. Pin the layout so this cannot regress silently.
+    #[test]
+    fn the_struct_size_and_offsets_match_the_kernel_abi() {
+        assert_eq!(size_of::<sched_attr>(), 60);
+        assert_eq!(offset_of!(sched_attr, size), 0);
+        assert_eq!(offset_of!(sched_attr, sched_flags), 8);
+        assert_eq!(offset_of!(sched_attr, sched_latency_nice), 56);
+
+        let attr = sched_attr::default();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                &attr as *const sched_attr as *const u8,
+                size_of::<sched_attr>(),
+            )
+        };
+        assert!(
+            bytes.iter().all(|&byte| byte == 0),
+            "a default value must have no uninitialised bytes to send to the kernel"
+        );
+    }
+
     /// The two raw syscalls have different arities: `sched_setattr` is
     /// `(pid, attr, flags)` with the byte count inside `attr.size`, while
     /// `sched_getattr` is `(pid, attr, size, flags)`. Neither mistake is a

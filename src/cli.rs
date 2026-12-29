@@ -157,8 +157,8 @@ pub struct Args {
     pub config_dir: Option<String>,
     #[bpaf(long)]
     /// Reload the configuration, the log level, and the rule, type and cgroup
-    /// files. Processes already tuned keep their settings until they are seen
-    /// again.
+    /// files (including `check_freq`). The always-on periodic refresh re-tunes
+    /// live processes every `check_freq` seconds.
     pub reload: bool,
     #[bpaf(long)]
     /// Force remove IPC semaphore
@@ -166,7 +166,7 @@ pub struct Args {
     // Both spellings: `--manualscanning` is what the Ananicy command line this
     // daemon is compatible with used, and ananicy-cpp still accepts it.
     #[bpaf(long("manual-scanning"), long("manualscanning"))]
-    /// Enable manual periodic scanning (also accepted as `--manualscanning`)
+    /// Lower the daemon's nice value to 19; the periodic /proc refresh runs regardless (also accepted as `--manualscanning`)
     pub manual_scanning: bool,
     #[bpaf(long)]
     /// Benchmark mode

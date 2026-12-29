@@ -73,7 +73,7 @@ Rust Performance Book):
   rule cache is keyed by `Box<str>` and bounded by `MAX_CACHEABLE_NAME`.
 
 Pin layout and invariants with tests: `size_of::<Rule>() == 72`,
-`size_of::<Identity>() == 16`, the cpuset mask width/coverage properties, and
+`size_of::<Identity>() == 32`, the cpuset mask width/coverage properties, and
 the pattern from `docs/internals/MEMORY.md` that universal guards must be *properties*, not
 lists of examples. Never weaken or delete an assertion to make a change pass; add
 a test that fails on revert.

@@ -423,7 +423,7 @@ answer different questions:
 - `rules_regex_<N>_rules/lookup_miss` — one uncached lookup, against a pool of
   names larger than the 5 000-entry cache so the lookup really does reach the
   regex loop. This is the per-exec cost in netlink mode and the per-process cost
-  of a manual scan, and it is the number to watch.
+  of the periodic refresh, and it is the number to watch.
 - `rules_regex_<N>_rules/cold_full_scan` — every process name looked up against
   a rule set built from scratch, which is the first scan after start-up or a
   `--reload`. It includes whatever one-time state an engine builds on its first

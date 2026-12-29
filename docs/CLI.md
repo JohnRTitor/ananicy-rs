@@ -99,9 +99,9 @@ still behaves the same way.
 - `--daemon`: Run in daemon mode (currently warns and runs in the foreground).
 - `--config <CONFIG>`: Override the default config file path (default: `/etc/ananicy.d/ananicy.conf`).
 - `--config-dir <CONFIG_DIR>`: Override the rules directory (default: `/etc/ananicy.d`).
-- `--reload`: Send a signal to the running `ananicy-rs` instance (via an IPC semaphore) to reload global configuration, the active log level, and the rule, type and cgroup files. A process already tuned keeps its settings until it is next seen, so nothing is re-tuned retroactively. `check_freq` still requires a restart: it is captured when the manual scanner starts.
-- `--force-remove-semaphore`: Remove the daemon's single-instance object, for the case where a crashed daemon left one behind. Exits 0 when the object is gone afterwards — including when there was none to remove — and 1 when it could not be removed, or when the object still belongs to a running `ananicy-rs`, which is reported by pid rather than unlinked. The divergences from `ananicy-cpp` are in the [compatibility audit](./internals/COMPATIBILITY.md).
-- `--manual-scanning` (`--manualscanning`): Enable periodic manual procfs scanning (useful if event listeners miss events).
+- `--reload`: Send `SIGUSR1` to the running `ananicy-rs` instance (identified through the IPC object) to reload global configuration, the active log level, and the rule, type and cgroup files. The always-on periodic refresh re-tunes live processes every `check_freq` seconds, and `check_freq` itself takes effect on reload.
+- `--force-remove-semaphore`: Remove the daemon's single-instance object, for the case where a crashed daemon left one behind. Exits 0 when the object is gone afterwards — including when there was none to remove — and 1 when it could not be removed, or when a live daemon holds its `flock` (the recorded PID is reported rather than the object being unlinked). The divergences from `ananicy-cpp` are in the [compatibility audit](./internals/COMPATIBILITY.md).
+- `--manual-scanning` (`--manualscanning`): Lower the daemon's own nice value to 19 so the always-on periodic refresh is less noticeable. The refresh runs whether or not this flag is set.
 - `--benchmark`: Run the daemon in benchmark mode for performance profiling.
 - `--benchmark-count <BENCHMARK_COUNT>`: Number of iterations to run in benchmark mode.
 - `--bpf-min-us <BPF_MIN_US>`: Minimum microseconds between reported events, per CPU. The default of `0` disables the check entirely, so an invocation without the flag reports every `exec` and `fork`.
@@ -124,7 +124,7 @@ still behaves the same way.
 - `--memory-stats`: Report memory usage, paging and reclaim counters once a minute. The counters that distinguish a daemon that is merely using memory from one that is being made to re-fetch it — `memory.events:high`, `pgmajfault`, `workingset_refault_file`, swap in and out — live in cgroupfs, one level above anything the process can see about itself, so without this there is nothing in the log to tell the two apart. See the [compatibility audit](./internals/COMPATIBILITY.md#1-project-identity-and-configuration) for what those numbers looked like when this was not visible.
 - `-v, --verbose`: Enable verbose output. With the `bpf` event source this also turns on the eBPF loader's own diagnostics, which is the only place the reason for a refused load or attach is printed.
 
-The active `loglevel` and per-event application flags are reloaded live, as are rule, type and cgroup files. `check_freq` is captured when the manual scanner starts, so changing it requires a daemon restart.
+The active `loglevel` and per-event application flags are reloaded live, as are rule, type and cgroup files and `check_freq` (re-read on each tick of the always-on periodic refresh).
 
 ### Commands
 

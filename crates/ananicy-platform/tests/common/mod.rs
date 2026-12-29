@@ -251,9 +251,7 @@ impl CgroupController for FakeController {
         let line = match quota {
             CpuQuota::Unlimited => "max 100000\n".to_string(),
             CpuQuota::Percentage(percent) => {
-                let cores = std::thread::available_parallelism()
-                    .map(|n| n.get() as u64)
-                    .unwrap_or(1);
+                let cores = ananicy_platform::cgroup::manager::online_cpu_count();
                 let value = 100_000u64
                     .saturating_mul(cores)
                     .saturating_mul(u64::from(percent.min(100)))

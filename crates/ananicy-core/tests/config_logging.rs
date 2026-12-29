@@ -72,6 +72,7 @@ fn generated_config_round_trips_logging_and_apply_flags() {
         log_applied_rule: true,
         apply_cgroups: false,
         apply_cpu_weight_from_nice: false,
+        foreign_cgroup_cpu_weight_policy: ananicy_core::config::ForeignCpuWeightPolicy::Skip,
         loglevel: LogLevel::Warn,
         ..ConfigSnapshot::default()
     };

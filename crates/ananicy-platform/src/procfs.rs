@@ -311,8 +311,13 @@ impl ProcfsScanner {
                     && let Ok(pid) = pid_str.parse::<i32>()
                 {
                     let name = get_command_from_pid(pid);
+                    let start_time = get_start_time(pid);
                     if tx
-                        .send(Process::new(Pid(pid), name).with_authoritative_name())
+                        .send(
+                            Process::new(Pid(pid), name)
+                                .with_authoritative_name()
+                                .with_start_time(start_time),
+                        )
                         .is_err()
                     {
                         break;

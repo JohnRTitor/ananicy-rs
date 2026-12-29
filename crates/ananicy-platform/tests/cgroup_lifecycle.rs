@@ -73,6 +73,77 @@ fn create_registered(hierarchy: &SimHierarchy, name: &str) -> std::path::PathBuf
     path
 }
 
+#[test]
+fn an_empty_cgroup_name_is_refused() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let status = create_cgroup("", CgroupSettings::default());
+    assert_eq!(
+        status,
+        CgroupApplyStatus::Failed {
+            kind: ananicy_core::worker::CgroupFailureKind::InvalidName
+        }
+    );
+    assert!(
+        !hierarchy.delegated_root.join("cpu.max").exists(),
+        "the delegated root itself must never be configured"
+    );
+    teardown();
+}
+
+/// A relative rule name and an absolute-from-root rule name can resolve to
+/// the same directory. Keeping only the removed name active must not delete
+/// a cgroup the other name still asks for.
+#[test]
+fn an_active_alias_protects_the_same_cgroup_path() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "alias.scope");
+    let absolute = hierarchy
+        .delegated_root
+        .strip_prefix(&hierarchy.mount_point)
+        .unwrap()
+        .join("alias.scope");
+    let active = vec![format!("/{}", absolute.display())];
+
+    let summary = reconcile_cgroups_with(
+        &active,
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(summary.active, 1);
+    assert_eq!(summary.removed, 0, "the alias still owns this directory");
+    assert!(path.exists());
+    teardown();
+}
+
+#[test]
+fn a_recreated_cgroup_path_is_not_reset_or_removed() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "recreated.scope");
+    clean_remove(&path).unwrap();
+    hierarchy.owned_cgroup("recreated.scope", &["cpu.max", "cpu.weight"]);
+    fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
+
+    let summary = reconcile_cgroups_with(
+        &[],
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(summary.skipped_recreated, 1);
+    assert_eq!(summary.removed, 0);
+    assert_eq!(
+        fs::read_to_string(path.join("cpu.max")).unwrap(),
+        "50000 100000\n"
+    );
+    teardown();
+}
+
 /// A temp hierarchy's control files are regular files, not kernel pseudo-files:
 /// they have to be removed before `rmdir` can succeed, the way the kernel
 /// removes its own control files when a cgroup is deleted.
@@ -85,6 +156,26 @@ fn clean_remove(path: &Path) -> io::Result<()> {
         }
     }
     fs::remove_dir(path)
+}
+
+/// systemd clears a delegated unit's controllers before a fresh start. A
+/// `.cgroups` rule whose directory survived a restart must re-enable `+cpu`
+/// before re-applying its settings, or quota and weight silently do nothing.
+#[test]
+fn an_adopted_cgroup_re_enables_cpu_on_its_parent() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    hierarchy.owned_cgroup("adopted.scope", &["cpu.max", "cpu.weight"]);
+    fs::write(hierarchy.delegated_root.join("cgroup.subtree_control"), "").unwrap();
+
+    let status = create_cgroup("adopted.scope", CgroupSettings::default());
+    assert!(!status.created(), "the cgroup already existed");
+    assert_eq!(
+        fs::read_to_string(hierarchy.delegated_root.join("cgroup.subtree_control")).unwrap(),
+        "+cpu\n",
+        "adoption must repair the controller state too"
+    );
+    teardown();
 }
 
 fn no_sleep() -> Arc<dyn Fn(Duration) + Send + Sync> {
@@ -177,7 +268,13 @@ fn a_new_cgroup_whose_settings_failed_is_still_registered() {
             ..Default::default()
         },
     );
-    assert_eq!(status, CgroupApplyStatus::SettingsFailed { created: true });
+    assert_eq!(
+        status,
+        CgroupApplyStatus::SettingsFailed {
+            created: true,
+            kind: ananicy_core::worker::CgroupFailureKind::NotFound,
+        }
+    );
     assert!(
         created_cgroup_names().contains(&"failed-settings.scope".to_string()),
         "a created cgroup must be registered even when its settings failed"
@@ -395,6 +492,132 @@ fn a_persistently_busy_cgroup_is_left_in_place_after_the_retry_bound() {
     teardown();
 }
 
+/// A concurrent removal between the existence check and `rmdir` is success,
+/// not a failure that leaves a stale ledger entry and a warning on every reload.
+#[test]
+fn an_enoent_rmdir_counts_as_removed() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "vanished.scope");
+    let options = ReconcileOptions {
+        sleep: no_sleep(),
+        remove_dir: Arc::new(|_: &Path| Err(io::Error::from_raw_os_error(libc::ENOENT))),
+    };
+
+    let summary = reconcile_cgroups_with(&[], &options);
+    assert_eq!(summary.removed, 1);
+    assert_eq!(summary.failures, 0);
+    assert!(
+        created_cgroup_names().is_empty(),
+        "the ledger entry is forgotten"
+    );
+    assert!(path.exists(), "we did not remove anything ourselves");
+    teardown();
+}
+
+/// `cgroup.events: populated 0` says nothing about *empty child cgroups*.
+/// A child this run did not create is not ours to delete, so its parent is
+/// retained with its settings intact instead of being reset for a removal
+/// that would fail with ENOTEMPTY.
+#[test]
+fn a_cgroup_with_an_unregistered_empty_child_is_retained() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "parent.scope");
+    let child = hierarchy.owned_cgroup("parent.scope/child.scope", &[]);
+    assert!(child.is_dir());
+    fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+    fs::write(path.join("cpu.max"), "50000 100000\n").unwrap();
+
+    let summary = reconcile_cgroups_with(
+        &[],
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(summary.retained_populated, 1);
+    assert_eq!(summary.removed, 0);
+    assert!(path.exists());
+    assert_eq!(
+        fs::read_to_string(path.join("cpu.max")).unwrap(),
+        "50000 100000\n",
+        "settings of a retained cgroup must not be reset"
+    );
+    teardown();
+}
+
+/// Both levels are registered. Cleanup must visit the child first, or the
+/// parent would look occupied and be left behind with its old CPU settings.
+#[test]
+fn nested_cgroups_are_removed_deepest_first() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let parent = create_registered(&hierarchy, "outer.scope");
+    let child = create_registered(&hierarchy, "outer.scope/inner.scope");
+
+    let summary = reconcile_cgroups_with(
+        &[],
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(summary.removed, 2, "both the child and the parent are ours");
+    assert!(!child.exists());
+    assert!(!parent.exists());
+    teardown();
+}
+
+#[test]
+fn an_eintr_rmdir_is_retried_without_a_backoff() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "interrupted.scope");
+    let failures = Arc::new(Mutex::new(2usize));
+    let remaining = Arc::clone(&failures);
+    let sleeps = Arc::new(Mutex::new(0usize));
+    let slept = Arc::clone(&sleeps);
+    let options = ReconcileOptions {
+        sleep: Arc::new(move |_: Duration| *slept.lock().unwrap() += 1),
+        remove_dir: Arc::new(move |path: &Path| {
+            let mut remaining = remaining.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            drop(remaining);
+            clean_remove(path)
+        }),
+    };
+
+    let summary = reconcile_cgroups_with(&[], &options);
+    assert_eq!(summary.removed, 1);
+    assert_eq!(summary.busy_retries, 0, "EINTR is not a busy retry");
+    assert_eq!(*sleeps.lock().unwrap(), 0);
+    assert!(!path.exists());
+    teardown();
+}
+
+#[test]
+fn an_enotempty_rmdir_is_not_retried() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let path = create_registered(&hierarchy, "nonempty.scope");
+    let sleeps = Arc::new(Mutex::new(0usize));
+    let slept = Arc::clone(&sleeps);
+    let options = ReconcileOptions {
+        sleep: Arc::new(move |_: Duration| *slept.lock().unwrap() += 1),
+        remove_dir: Arc::new(|_: &Path| Err(io::Error::from_raw_os_error(libc::ENOTEMPTY))),
+    };
+
+    let summary = reconcile_cgroups_with(&[], &options);
+    assert_eq!(summary.failures, 1);
+    assert_eq!(*sleeps.lock().unwrap(), 0, "ENOTEMPTY is terminal");
+    assert!(path.exists());
+    teardown();
+}
+
 /// The symlink guard must also run when a rule names a cgroup that already
 /// exists: `Path::exists()` follows the link, so the "adopt existing" branch
 /// is otherwise a bypass around `ensure_child`'s check.
@@ -412,8 +635,88 @@ fn an_existing_symlinked_cgroup_is_refused_on_the_adoption_path() {
     let status = create_cgroup("escape.scope", CgroupSettings::default());
     assert_eq!(
         status,
-        CgroupApplyStatus::Failed,
+        CgroupApplyStatus::Failed {
+            kind: ananicy_core::worker::CgroupFailureKind::InvalidName
+        },
         "an adopted cgroup behind a symlink must be refused"
+    );
+    teardown();
+}
+
+/// Creating a nested rule cgroup without a pre-existing parent must register
+/// the implicitly created intermediate directory too. Keeping the leaf active
+/// preserves the parent without warning; removing the leaf cleans both up
+/// deepest-first.
+#[test]
+fn nested_create_registers_and_cleans_intermediate_cgroup() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let status = create_cgroup("parent.scope/child.scope", CgroupSettings::default());
+    assert_eq!(status, CgroupApplyStatus::Applied { created: true });
+    let parent = hierarchy.delegated_root.join("parent.scope");
+    let child = parent.join("child.scope");
+    assert!(parent.is_dir());
+    assert!(child.is_dir());
+
+    // Keep the leaf active: the intermediate must stay active, not warn/delete.
+    let active_summary = reconcile_cgroups_with(
+        &["parent.scope/child.scope".to_string()],
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(active_summary.active, 2);
+    assert_eq!(active_summary.retained_populated, 0);
+    assert_eq!(active_summary.removed, 0);
+
+    // Seed empty `cgroup.procs` files (the kernel creates them on real
+    // cgroupfs; a temp dir without them is treated as populated, fail-closed).
+    fs::write(parent.join("cgroup.procs"), "").unwrap();
+    fs::write(child.join("cgroup.procs"), "").unwrap();
+
+    // Drop the leaf rule: both child and parent must be removed deepest-first.
+    let cleanup_summary = reconcile_cgroups_with(
+        &[],
+        &ReconcileOptions {
+            sleep: no_sleep(),
+            remove_dir: Arc::new(clean_remove),
+        },
+    );
+    assert_eq!(cleanup_summary.removed, 2);
+    assert!(!child.exists());
+    assert!(!parent.exists());
+    teardown();
+}
+
+/// A `.cgroups` rule naming an absolute Foreign cgroup must not write
+/// `cpu.weight` outside the delegated subtree via the adoption branch.
+#[test]
+fn a_foreign_cgroups_rule_cannot_write_cpu_weight() {
+    let hierarchy = SimHierarchy::new();
+    let _guard = install(&hierarchy);
+    let foreign = hierarchy.mount_point.join("user.slice");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("cpu.weight"), "100\n").unwrap();
+
+    let status = create_cgroup(
+        "/user.slice",
+        CgroupSettings {
+            cpu_weight: Some(500),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        status,
+        CgroupApplyStatus::SettingsFailed {
+            created: false,
+            kind: ananicy_core::worker::CgroupFailureKind::Foreign,
+        },
+        "rule-driven cpu.weight must be refused on a foreign cgroup"
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("cpu.weight")).unwrap(),
+        "100\n"
     );
     teardown();
 }
