@@ -99,8 +99,9 @@ ProtectKernelTunables=yes
 # driver's `amd_x3d_mode` attribute — so `x3d_mode` in ananicy.conf could never be
 # applied, and the failure was only visible as one warning at start-up.
 # `ReadWritePaths=` is applied before the read-only remount and is the documented
-# way to carve a subdirectory back out of one.
-ReadWritePaths=/sys/bus/platform/drivers/amd_x3d_vcache
+# way to carve a subdirectory back out of one. The leading `-` marks it optional
+# so systemd does not fail with 226/NAMESPACE where the driver is absent.
+ReadWritePaths=-/sys/bus/platform/drivers/amd_x3d_vcache
 
 CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_RESOURCE CAP_DAC_READ_SEARCH CAP_SYS_ADMIN CAP_DAC_OVERRIDE
 ProcSubset=pid
