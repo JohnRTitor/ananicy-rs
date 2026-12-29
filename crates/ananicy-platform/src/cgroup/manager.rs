@@ -1,7 +1,7 @@
 use std::{
     fmt, io,
     num::NonZeroUsize,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -12,9 +12,14 @@ use ananicy_core::config::ForeignCpuWeightPolicy;
 
 use {
     lru::LruCache,
+    rustix::{
+        fd::{IntoRawFd, OwnedFd},
+        fs::{AtFlags, Mode, OFlags, ResolveFlags, mkdirat, openat, openat2, unlinkat},
+        io::Errno,
+    },
     std::{
-        fs::{self, OpenOptions},
-        io::Write,
+        fs,
+        io::{Read, Write},
     },
     tracing::{debug, error, warn},
 };
@@ -26,6 +31,303 @@ use crate::{
     },
     cgroups::CpuQuota,
 };
+
+/// Strict `openat2(2)` resolution flags enforced on every cgroup lookup:
+/// never escape the pinned root (`BENEATH`), never cross a mount boundary
+/// (`NO_XDEV`), never follow magic links (`NO_MAGICLINKS`), and never follow
+/// symlinks (`NO_SYMLINKS`). There is deliberately no fallback to plain
+/// `openat` when the kernel or seccomp refuses `openat2`.
+const CGROUP_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_XDEV)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_SYMLINKS);
+
+/// Holds the pinned directory descriptors for `openat2`-confined cgroup access.
+#[derive(Clone)]
+struct PinnedRoots {
+    /// v2: pinned delegated root; v1: pinned `<mount_point>/cpu`.
+    owned_root_fd: Option<Arc<OwnedFd>>,
+    /// v2: pinned hierarchy mount root (for Foreign `cpu.weight` mirror under `allow`/`warn`).
+    mount_root_fd: Option<Arc<OwnedFd>>,
+    /// True only when `probe_openat2` succeeded on the pinned root(s).
+    openat2_ready: bool,
+}
+
+impl fmt::Debug for PinnedRoots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedRoots")
+            .field("has_owned", &self.owned_root_fd.is_some())
+            .field("has_mount", &self.mount_root_fd.is_some())
+            .field("openat2_ready", &self.openat2_ready)
+            .finish()
+    }
+}
+
+fn open_root_dirfd(path: &Path) -> Result<OwnedFd, Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    openat(rustix::fs::CWD, path, flags, Mode::empty())
+}
+
+fn probe_openat2(dirfd: &OwnedFd) -> Result<(), Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    openat2(dirfd, ".", flags, Mode::empty(), CGROUP_RESOLVE_FLAGS).map(|_| ())
+}
+
+impl PinnedRoots {
+    fn open(info: &CgroupInfo, delegated_root: Option<&Path>) -> Self {
+        match info.version {
+            CgroupVersion::None => Self::disabled(),
+            CgroupVersion::V1 => {
+                // Pin `<mount_point>/cpu` so `RESOLVE_NO_XDEV` stays enabled
+                // even though v1 mounts each controller as its own filesystem.
+                let cpu_root = joined(&info.mount_point, &["cpu"]);
+                let owned_fd = match open_root_dirfd(&cpu_root) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        debug!(
+                            "Cgroup v1: could not pin controller root {:?} ({}); cgroup mutations disabled",
+                            cpu_root, e
+                        );
+                        return Self::disabled();
+                    }
+                };
+                match probe_openat2(&owned_fd) {
+                    Ok(()) => Self {
+                        owned_root_fd: Some(Arc::new(owned_fd)),
+                        mount_root_fd: None,
+                        openat2_ready: true,
+                    },
+                    Err(e) => {
+                        warn!(
+                            "Cgroup v1: openat2(RESOLVE_*) unavailable on {:?} ({}); failing closed (cgroup mutations disabled)",
+                            cpu_root, e
+                        );
+                        Self::disabled()
+                    }
+                }
+            }
+            CgroupVersion::V2 => {
+                let mount_fd = match open_root_dirfd(&info.mount_point) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        debug!(
+                            "Cgroup v2: could not pin mount root {:?} ({}); cgroup mutations disabled",
+                            info.mount_point, e
+                        );
+                        return Self::disabled();
+                    }
+                };
+                if let Err(e) = probe_openat2(&mount_fd) {
+                    warn!(
+                        "Cgroup v2: openat2(RESOLVE_*) unavailable on mount root {:?} ({}); failing closed (cgroup mutations disabled)",
+                        info.mount_point, e
+                    );
+                    return Self::disabled();
+                }
+                // Open `delegated_root` relative to `mount_fd` via `openat2` so
+                // intermediate components cannot traverse symlinks or cross mounts.
+                let owned_fd = match delegated_root {
+                    Some(root) => match relative_to_root(root, &info.mount_point) {
+                        Ok(rel) => match open_dir_beneath(&mount_fd, rel) {
+                            Ok(fd) => Some(Arc::new(fd)),
+                            Err(e) => {
+                                warn!(
+                                    "Cgroup v2: could not pin delegated root {:?} beneath {:?} ({}); owned mutations disabled",
+                                    root, info.mount_point, e
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            warn!(
+                                "Cgroup v2: delegated root {:?} escapes mount {:?} ({}); owned mutations disabled",
+                                root, info.mount_point, e
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                Self {
+                    owned_root_fd: owned_fd,
+                    mount_root_fd: Some(Arc::new(mount_fd)),
+                    openat2_ready: true,
+                }
+            }
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            owned_root_fd: None,
+            mount_root_fd: None,
+            openat2_ready: false,
+        }
+    }
+}
+
+/// Strictly parses `cgroup.events` for the `populated` key.
+/// Rejects missing, duplicate, or malformed `populated` entries by returning `None`.
+pub fn parse_cgroup_events_populated(content: &str) -> Option<bool> {
+    let mut populated: Option<bool> = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if key == "populated" {
+            if populated.is_some() {
+                return None;
+            }
+            let val = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            populated = match val {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => return None,
+            };
+        }
+    }
+    populated
+}
+
+/// Returns the path of `target` relative to `root`, refusing escapes.
+fn relative_to_root<'a>(target: &'a Path, root: &Path) -> CgroupResult<&'a Path> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| CgroupError::Foreign)?;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => return Err(CgroupError::InvalidName(target.display().to_string())),
+        }
+    }
+    Ok(rel)
+}
+
+fn rel_or_dot(rel: &Path) -> &Path {
+    if rel.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        rel
+    }
+}
+
+fn open_dir_beneath(root: &OwnedFd, rel: &Path) -> CgroupResult<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    openat2(
+        root,
+        rel_or_dot(rel),
+        flags,
+        Mode::empty(),
+        CGROUP_RESOLVE_FLAGS,
+    )
+    .map_err(|e| control_error(rel, io::Error::from(e)))
+}
+
+fn open_file_beneath(
+    root: &OwnedFd,
+    rel_dir: &Path,
+    file: &str,
+    oflags: OFlags,
+) -> CgroupResult<fs::File> {
+    let rel_file = if rel_dir.as_os_str().is_empty() {
+        PathBuf::from(file)
+    } else {
+        rel_dir.join(file)
+    };
+    openat2(
+        root,
+        &rel_file,
+        oflags | OFlags::CLOEXEC,
+        Mode::empty(),
+        CGROUP_RESOLVE_FLAGS,
+    )
+    .map(fs::File::from)
+    .map_err(|e| control_error(&rel_file, io::Error::from(e)))
+}
+
+fn read_file_beneath(dirfd: &OwnedFd, file: &str) -> io::Result<String> {
+    let mut f = openat2(
+        dirfd,
+        file,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        CGROUP_RESOLVE_FLAGS,
+    )
+    .map(fs::File::from)
+    .map_err(io::Error::from)?;
+    let mut buf = String::new();
+    f.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+/// Checks whether a pinned directory contains any immediate child directory,
+/// without following symlinks or resolving paths outside `dirfd`.
+fn dir_has_child_dir(dirfd: &OwnedFd) -> bool {
+    let Ok(scan_fd) = openat2(
+        dirfd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        CGROUP_RESOLVE_FLAGS,
+    ) else {
+        return true; // fail closed if directory cannot be inspected
+    };
+    // SAFETY: `into_raw_fd` transfers exclusive ownership of the fd to `fdopendir`,
+    // and `closedir` frees the stream and closes that fd on every exit path.
+    let raw = scan_fd.into_raw_fd();
+    let dir = unsafe { libc::fdopendir(raw) };
+    if dir.is_null() {
+        unsafe { libc::close(raw) };
+        return true; // fail closed
+    }
+    let raw_dirfd = unsafe { libc::dirfd(dir) };
+    let mut found_dir = false;
+    loop {
+        // Clear errno before each `readdir(3)` so EOF (errno == 0) can be
+        // distinguished from a read error (errno != 0) and fail closed.
+        unsafe { *libc::__errno_location() = 0 };
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            if unsafe { *libc::__errno_location() } != 0 {
+                found_dir = true; // fail closed on readdir error
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and valid until the next `readdir`/`closedir`.
+        let name_ptr = unsafe { (*entry).d_name.as_ptr() };
+        let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let d_type = unsafe { (*entry).d_type };
+        let is_dir = if d_type == libc::DT_DIR {
+            true
+        } else if d_type == libc::DT_UNKNOWN {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let rc =
+                unsafe { libc::fstatat(raw_dirfd, name_ptr, &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
+            if rc != 0 {
+                // Only ENOENT means the entry vanished; any other error fails closed.
+                unsafe { *libc::__errno_location() != libc::ENOENT }
+            } else {
+                (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            }
+        } else {
+            false
+        };
+        if is_dir {
+            found_dir = true;
+            break;
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    found_dir
+}
 
 /// Render a whole control-file line into a caller-provided stack buffer.
 ///
@@ -86,11 +388,38 @@ fn write_control_line_with_retry(
     Err(last.expect("at least one attempt is made"))
 }
 
-pub trait CgroupController {
+/// Type of the optional directory-removal seam injected by lifecycle tests.
+pub type RemoveDirHook<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
+pub trait CgroupController: Send + Sync {
+    fn info(&self) -> &CgroupInfo;
+    fn delegated_root(&self) -> Option<&Path>;
+    fn resolve(&self, name: &str) -> Option<PathBuf>;
+    fn resolve_process_path(&self, path: &Path) -> CgroupResult<PathBuf>;
+    fn is_removable_owned(&self, target: &Path) -> bool;
+    fn stat_inode(&self, target: &Path) -> CgroupResult<u64>;
+    fn create_or_adopt(&self, name: &str) -> CgroupResult<(PathBuf, Vec<PathBuf>)>;
     fn ensure_child(&self, name: &str) -> CgroupResult<PathBuf>;
+    fn ensure_cpu(&self, target: &Path) -> CgroupResult<()>;
+    fn is_empty(&self, target: &Path) -> bool;
+    fn reset_cpu_settings(&self, target: &Path) -> CgroupResult<()>;
+    fn delete(
+        &self,
+        target: &Path,
+        attempts: u8,
+        backoff: Duration,
+        sleep: &dyn Fn(Duration),
+        remove_dir: Option<RemoveDirHook<'_>>,
+    ) -> CgroupResult<usize>;
     fn move_pid(&self, pid: i32, target: &Path) -> CgroupResult<()>;
     fn set_cpu_max(&self, target: &Path, quota: CpuQuota) -> CgroupResult<()>;
     fn set_cpu_weight(&self, target: &Path, weight: u32) -> CgroupResult<()>;
+    fn set_cpu_weight_with_policy(
+        &self,
+        target: &Path,
+        weight: u32,
+        policy: ForeignCpuWeightPolicy,
+    ) -> CgroupResult<()>;
 }
 
 /// Maps an I/O failure from a control file to a typed cgroup error.
@@ -115,50 +444,9 @@ fn is_errno(error: &CgroupError, errno: i32) -> bool {
     matches!(error, CgroupError::Io(e) if e.raw_os_error() == Some(errno))
 }
 
-/// Refuse a target whose path crosses a symbolic link.
-///
-/// `resolve_rule_name` validates components lexically, and `create_dir_all`
-/// follows symlinks: a link named `delegated/escape` pointing at `user.slice`
-/// would let a rule create a directory outside the delegated subtree even
-/// though the name passed every lexical check. Real cgroupfs forbids symlinks,
-/// but a writable temp hierarchy or a mis-mounted base does not, so check the
-/// existing ancestors before any directory is created.
-pub(crate) fn no_symlink_component(path: &Path, base: &Path) -> CgroupResult<()> {
-    let mut current = path.to_path_buf();
-    loop {
-        if current == base {
-            return Ok(());
-        }
-        if let Ok(meta) = fs::symlink_metadata(&current)
-            && meta.file_type().is_symlink()
-        {
-            warn!(
-                "Security: Refusing cgroup target {:?}: a component is a symlink",
-                path
-            );
-            return Err(CgroupError::InvalidName(path.display().to_string()));
-        }
-        if !current.pop() {
-            return Ok(());
-        }
-    }
-}
-
-/// The single way this module opens cgroup control and pid files for writing.
-///
-/// `O_NOFOLLOW` closes the check-then-open window: a control file replaced by a
-/// symlink between an existence check and the open is rejected by the kernel
-/// instead of redirecting the write. `O_CLOEXEC` is set by Rust's `OpenOptions`
-/// on Unix by default, so the fd never survives into a child process without
-/// an explicit `dup`; restating it in `custom_flags` would add nothing.
-fn open_control(target: &Path, file: &str) -> CgroupResult<fs::File> {
-    let path = joined(target, &[file]);
-    OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|error| control_error(&path, error))
-}
+// All cgroup control and directory opens go through `open_file_beneath` /
+// `open_dir_beneath` (`openat2` with `RESOLVE_BENEATH | NO_XDEV |
+// NO_MAGICLINKS | NO_SYMLINKS`) against pinned root directory descriptors.
 
 /// `base` with each of `segments` appended, in a single allocation.
 ///
@@ -344,6 +632,7 @@ impl fmt::Debug for CpuCountSource {
 pub struct CgroupManager {
     info: CgroupInfo,
     delegated_root: Option<PathBuf>,
+    pinned: PinnedRoots,
     cpu_count: CpuCountSource,
     /// Cgroups already reported as having no bandwidth control file.
     ///
@@ -402,9 +691,11 @@ impl CgroupManager {
             }
         }
 
+        let pinned = PinnedRoots::open(&info, delegated_root.as_deref());
         Self {
             info,
             delegated_root,
+            pinned,
             cpu_count: CpuCountSource(Arc::new(online_cpu_count)),
             reported_weightless: Arc::new(Mutex::new(reported_cache())),
             reported_weight_write_failures: Arc::new(Mutex::new(reported_cache())),
@@ -416,14 +707,71 @@ impl CgroupManager {
     /// Creates a CgroupManager with a specific delegated root, useful for testing.
     #[doc(hidden)]
     pub fn new_with_root(info: CgroupInfo, delegated_root: Option<PathBuf>) -> Self {
+        let pinned = PinnedRoots::open(&info, delegated_root.as_deref());
         Self {
             info,
             delegated_root,
+            pinned,
             cpu_count: CpuCountSource(Arc::new(online_cpu_count)),
             reported_weightless: Arc::new(Mutex::new(reported_cache())),
             reported_weight_write_failures: Arc::new(Mutex::new(reported_cache())),
             reported_foreign_weight: Arc::new(Mutex::new(reported_cache())),
             reported_controller_failures: Arc::new(Mutex::new(reported_cache())),
+        }
+    }
+
+    /// Simulates an unavailable `openat2` syscall so tests can verify
+    /// fail-closed behavior with no plain-`openat` fallback.
+    #[doc(hidden)]
+    pub fn with_openat2_unavailable(mut self) -> Self {
+        self.pinned = PinnedRoots::disabled();
+        self
+    }
+
+    fn require_owned_root(&self) -> CgroupResult<(&OwnedFd, PathBuf)> {
+        if !self.pinned.openat2_ready {
+            return Err(CgroupError::NoController);
+        }
+        let fd = self
+            .pinned
+            .owned_root_fd
+            .as_deref()
+            .ok_or(CgroupError::NoController)?;
+        let root_path = match self.info.version {
+            CgroupVersion::V1 => joined(&self.info.mount_point, &["cpu"]),
+            CgroupVersion::V2 => self
+                .delegated_root
+                .clone()
+                .ok_or(CgroupError::NoController)?,
+            CgroupVersion::None => return Err(CgroupError::NoController),
+        };
+        Ok((fd, root_path))
+    }
+
+    fn require_mount_root(&self) -> CgroupResult<(&OwnedFd, &Path)> {
+        if !self.pinned.openat2_ready {
+            return Err(CgroupError::NoController);
+        }
+        let fd = self
+            .pinned
+            .mount_root_fd
+            .as_deref()
+            .ok_or(CgroupError::NoController)?;
+        Ok((fd, &self.info.mount_point))
+    }
+
+    fn unlink_dir_beneath(&self, target: &Path) -> CgroupResult<()> {
+        let (root_fd, root_path) = self.require_owned_root()?;
+        let rel = relative_to_root(target, &root_path)?;
+        let Some(leaf) = rel.file_name() else {
+            return Err(CgroupError::InvalidName(target.display().to_string()));
+        };
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let parent_fd = open_dir_beneath(root_fd, parent_rel)?;
+        match unlinkat(&parent_fd, leaf, AtFlags::REMOVEDIR) {
+            Ok(()) => Ok(()),
+            Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(control_error(target, io::Error::from(e))),
         }
     }
 
@@ -569,8 +917,26 @@ impl CgroupManager {
     }
 
     pub fn cgroup_exists(&self, name: &str) -> bool {
-        self.resolve_target_dir(name)
-            .is_some_and(|target| target.exists())
+        let Ok(target) = self.resolve_target(name) else {
+            return false;
+        };
+        let ownership = CgroupOwnership::classify(
+            &target,
+            self.delegated_root.as_deref(),
+            self.info.version == CgroupVersion::V2,
+        );
+        let Ok((root_fd, root_path)) = (if ownership == CgroupOwnership::Foreign {
+            self.require_mount_root()
+                .map(|(fd, p)| (fd, p.to_path_buf()))
+        } else {
+            self.require_owned_root()
+        }) else {
+            return false;
+        };
+        let Ok(rel) = relative_to_root(&target, &root_path) else {
+            return false;
+        };
+        open_dir_beneath(root_fd, rel).is_ok()
     }
 
     /// The delegated root this manager resolves relative names against, if any.
@@ -611,50 +977,18 @@ impl CgroupManager {
     /// times. Returns how many retries were needed.
     ///
     /// `remove_dir` and `sleep` are parameters so the retry can be driven by a
-    /// hermetic test: a real cgroup filesystem cannot be told to return
-    /// `EBUSY` on demand, and waiting through a real backoff in a test would
-    /// make a bounded retry look like a hang. The production caller passes
-    /// `fs::remove_dir` and `thread::sleep`.
+    /// hermetic test without real backoff or mutating cgroupfs. Production
+    /// callers pass `None` via `reconcile_cgroups`, which uses pinned-dirfd
+    /// `unlinkat(..., AtFlags::REMOVEDIR)`.
     pub fn remove_cgroup(
         &self,
         target: &Path,
         attempts: u8,
         backoff: Duration,
         sleep: &dyn Fn(Duration),
-        remove_dir: &dyn Fn(&Path) -> io::Result<()>,
+        remove_dir: RemoveDirHook<'_>,
     ) -> CgroupResult<usize> {
-        if !self.is_removable_owned(target) {
-            return Err(CgroupError::Foreign);
-        }
-        let mut retries = 0;
-        for attempt in 0..attempts {
-            match remove_dir(target) {
-                // A concurrent reload or another writer may have removed the
-                // directory after our emptiness check. That is the state we
-                // wanted, not a failure.
-                Ok(()) => return Ok(retries),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(retries),
-                Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
-                // Empty child cgroups are not processes, so the population
-                // check cannot see them. Retrying EBUSY twenty times then
-                // failing hides the real reason; treat it as terminal.
-                Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
-                    return Err(CgroupError::Busy);
-                }
-                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    // The kernel can briefly keep a cgroup busy while another
-                    // writer moves its last process out. Give up after the
-                    // caller's bound instead of spinning or exiting.
-                    if attempt + 1 == attempts {
-                        return Err(CgroupError::Busy);
-                    }
-                    retries += 1;
-                    sleep(backoff);
-                }
-                Err(error) => return Err(control_error(target, error)),
-            }
-        }
-        Err(CgroupError::Busy)
+        self.delete_impl(target, attempts, backoff, sleep, Some(remove_dir))
     }
     /// Enables the `cpu` controller on `dir` if it is ours and the kernel
     /// exposes the control file. Read-before-write keeps repeated writes out
@@ -664,18 +998,6 @@ impl CgroupManager {
         if self.info.version != CgroupVersion::V2 {
             return;
         }
-        let subtree_control = dir.join("cgroup.subtree_control");
-        if !subtree_control.exists() {
-            return;
-        }
-        let cpu_enabled = fs::read_to_string(&subtree_control).is_ok_and(|controllers| {
-            controllers
-                .split_whitespace()
-                .any(|c| c == "cpu" || c == "+cpu")
-        });
-        if cpu_enabled {
-            return;
-        }
         // The delegated root's own parent is still systemd's: never enable a
         // controller above the delegation boundary.
         if CgroupOwnership::classify(dir, self.delegated_root.as_deref(), true)
@@ -683,14 +1005,35 @@ impl CgroupManager {
         {
             return;
         }
-        if let Err(e) = open_control(dir, "cgroup.subtree_control").and_then(|mut f| {
+        let Ok((root_fd, root_path)) = self.require_owned_root() else {
+            return;
+        };
+        let Ok(rel) = relative_to_root(dir, &root_path) else {
+            return;
+        };
+        let Ok(dirfd) = open_dir_beneath(root_fd, rel) else {
+            return;
+        };
+        let Ok(controllers) = read_file_beneath(&dirfd, "cgroup.subtree_control") else {
+            return;
+        };
+        let cpu_enabled = controllers
+            .split_whitespace()
+            .any(|c| c == "cpu" || c == "+cpu");
+        if cpu_enabled {
+            return;
+        }
+        let subtree_control = dir.join("cgroup.subtree_control");
+        if let Err(e) = open_file_beneath(
+            &dirfd,
+            Path::new(""),
+            "cgroup.subtree_control",
+            OFlags::WRONLY,
+        )
+        .and_then(|mut f| {
             f.write_all(b"+cpu\n")
                 .map_err(|e| control_error(&subtree_control, e))
         }) {
-            // A cgroup holding processes cannot become an inner node
-            // ("no internal process"), so this is the case where CPU rules
-            // will silently do nothing. Adoption retries this on every reload,
-            // so warn once per parent rather than once per rule per reload.
             let parent = dir.to_path_buf();
             let message = format!(
                 "Could not enable the cpu controller on {}: {}. Cgroups created under it \
@@ -700,6 +1043,19 @@ impl CgroupManager {
                 e
             );
             Self::report_once(&self.reported_controller_failures, &parent, || message);
+        }
+    }
+
+    fn rollback_created(&self, root_fd: &OwnedFd, root_path: &Path, created_dirs: &[PathBuf]) {
+        for created in created_dirs.iter().rev() {
+            if let Ok(rel) = relative_to_root(created, root_path)
+                && let Some(leaf) = rel.file_name()
+            {
+                let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+                if let Ok(parent_fd) = open_dir_beneath(root_fd, parent_rel) {
+                    let _ = unlinkat(&parent_fd, leaf, AtFlags::REMOVEDIR);
+                }
+            }
         }
     }
 
@@ -713,43 +1069,53 @@ impl CgroupManager {
     /// created by this call so the caller can register them for cleanup, and
     /// rolls them back if a later step fails.
     pub fn ensure_cpu_on_prefix(&self, dir: &Path, create: bool) -> CgroupResult<Vec<PathBuf>> {
-        let base = self
-            .delegated_root
-            .as_deref()
-            .unwrap_or(&self.info.mount_point);
+        if self.info.version != CgroupVersion::V2 {
+            return Ok(Vec::new());
+        }
+        let (root_fd, base) = self.require_owned_root()?;
         // A parent above the delegation boundary is not ours to configure.
-        // The caller's own ownership check still refuses a Foreign *target*;
-        // here we simply have nothing to enable (the empty-name case resolves
-        // to the delegated root, whose parent is a systemd slice).
-        let Ok(relative) = dir.strip_prefix(base) else {
+        let Ok(relative) = dir.strip_prefix(&base) else {
             return Ok(Vec::new());
         };
-        let mut current = base.to_path_buf();
+        let mut current = base.clone();
         let mut created_dirs = Vec::new();
         self.enable_cpu_on(&current);
         for component in relative.components() {
             let Component::Normal(name) = component else {
-                for created in created_dirs.iter().rev() {
-                    let _ = fs::remove_dir(created);
-                }
+                self.rollback_created(root_fd, &base, &created_dirs);
                 return Err(CgroupError::InvalidName(dir.display().to_string()));
             };
+            let parent_rel = current
+                .strip_prefix(&base)
+                .map_err(|_| CgroupError::Foreign)?
+                .to_path_buf();
             current.push(name);
-            if !current.exists() && create {
-                if let Err(e) = no_symlink_component(&current, &self.info.mount_point) {
-                    for created in created_dirs.iter().rev() {
-                        let _ = fs::remove_dir(created);
-                    }
-                    return Err(e);
-                }
-                match fs::create_dir(&current) {
-                    Ok(()) => created_dirs.push(current.clone()),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        for created in created_dirs.iter().rev() {
-                            let _ = fs::remove_dir(created);
+            let cur_rel = current
+                .strip_prefix(&base)
+                .map_err(|_| CgroupError::Foreign)?;
+            if create {
+                match open_dir_beneath(root_fd, cur_rel) {
+                    Ok(_) => {}
+                    Err(CgroupError::NotFound) => {
+                        let parent_fd = match open_dir_beneath(root_fd, &parent_rel) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                self.rollback_created(root_fd, &base, &created_dirs);
+                                return Err(e);
+                            }
+                        };
+                        match mkdirat(&parent_fd, name, Mode::from_raw_mode(0o755)) {
+                            Ok(()) => created_dirs.push(current.clone()),
+                            Err(Errno::EXIST) => {}
+                            Err(e) => {
+                                self.rollback_created(root_fd, &base, &created_dirs);
+                                return Err(control_error(&current, io::Error::from(e)));
+                            }
                         }
-                        return Err(control_error(&current, e));
+                    }
+                    Err(e) => {
+                        self.rollback_created(root_fd, &base, &created_dirs);
+                        return Err(e);
                     }
                 }
             }
@@ -758,17 +1124,12 @@ impl CgroupManager {
         Ok(created_dirs)
     }
 
-    /// Creates `name` (and any missing Owned intermediate directories) and
-    /// returns `(target_dir, created_dirs)` so callers can register every
-    /// directory created by this run for reconciliation. Rolls back newly
-    /// created intermediates if creating the leaf fails.
+    /// Creates `name` (and any missing Owned intermediate directories) via
+    /// pinned-dirfd `openat2` + `mkdirat` and returns `(target_dir, created_dirs)`
+    /// so callers can register every directory created by this run. Rolls back
+    /// newly created intermediates if creating the leaf fails.
     pub fn ensure_child_tracking(&self, name: &str) -> CgroupResult<(PathBuf, Vec<PathBuf>)> {
         let target_dir = self.resolve_target(name)?;
-        // Check the existing ancestors before `create_dir_all` can follow a
-        // symlink out of the delegated subtree. The mount point is the trusted
-        // base; everything below it must be a real directory.
-        no_symlink_component(&target_dir, &self.info.mount_point)?;
-
         let ownership = CgroupOwnership::classify(
             &target_dir,
             self.delegated_root.as_deref(),
@@ -777,38 +1138,97 @@ impl CgroupManager {
 
         match ownership {
             CgroupOwnership::Legacy => {
+                let (root_fd, base) = self.require_owned_root()?;
+                let rel = relative_to_root(&target_dir, &base)?.to_path_buf();
+                let mut current = base.clone();
                 let mut created_dirs = Vec::new();
-                if !target_dir.exists() {
-                    if let Err(e) = fs::create_dir_all(&target_dir) {
-                        error!("ensure_child(V1): Failed to create cgroup {}: {}", name, e);
-                        return Err(control_error(&target_dir, e));
+                for component in rel.components() {
+                    let Component::Normal(part) = component else {
+                        self.rollback_created(root_fd, &base, &created_dirs);
+                        return Err(CgroupError::InvalidName(name.to_string()));
+                    };
+                    let parent_rel = current
+                        .strip_prefix(&base)
+                        .map_err(|_| CgroupError::Foreign)?
+                        .to_path_buf();
+                    current.push(part);
+                    let cur_rel = current
+                        .strip_prefix(&base)
+                        .map_err(|_| CgroupError::Foreign)?;
+                    match open_dir_beneath(root_fd, cur_rel) {
+                        Ok(_) => {}
+                        Err(CgroupError::NotFound) => {
+                            let parent_fd = match open_dir_beneath(root_fd, &parent_rel) {
+                                Ok(fd) => fd,
+                                Err(e) => {
+                                    self.rollback_created(root_fd, &base, &created_dirs);
+                                    return Err(e);
+                                }
+                            };
+                            match mkdirat(&parent_fd, part, Mode::from_raw_mode(0o755)) {
+                                Ok(()) => created_dirs.push(current.clone()),
+                                Err(Errno::EXIST) => {}
+                                Err(e) => {
+                                    self.rollback_created(root_fd, &base, &created_dirs);
+                                    error!(
+                                        "ensure_child(V1): Failed to create cgroup {}: {}",
+                                        name, e
+                                    );
+                                    return Err(control_error(&current, io::Error::from(e)));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.rollback_created(root_fd, &base, &created_dirs);
+                            return Err(e);
+                        }
                     }
-                    created_dirs.push(target_dir.clone());
                 }
                 Ok((target_dir, created_dirs))
             }
             CgroupOwnership::Owned => {
-                // Enable `+cpu` on the whole Owned prefix first. For a nested
-                // name the intermediate directories do not exist yet, so they
-                // have to be created one level at a time with their parent's
-                // controller already enabled.
+                let (root_fd, base) = self.require_owned_root()?;
                 let mut created_dirs = if let Some(parent) = target_dir.parent() {
                     self.ensure_cpu_on_prefix(parent, true)?
                 } else {
                     Vec::new()
                 };
 
-                if !target_dir.exists() {
-                    match fs::create_dir(&target_dir) {
-                        Ok(()) => created_dirs.push(target_dir.clone()),
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => {
-                            for created in created_dirs.iter().rev() {
-                                let _ = fs::remove_dir(created);
+                let rel = match relative_to_root(&target_dir, &base) {
+                    Ok(rel) => rel,
+                    Err(e) => {
+                        self.rollback_created(root_fd, &base, &created_dirs);
+                        return Err(e);
+                    }
+                };
+                match open_dir_beneath(root_fd, rel) {
+                    Ok(_) => {}
+                    Err(CgroupError::NotFound) => {
+                        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+                        let Some(leaf) = rel.file_name() else {
+                            self.rollback_created(root_fd, &base, &created_dirs);
+                            return Err(CgroupError::InvalidName(name.to_string()));
+                        };
+                        let parent_fd = match open_dir_beneath(root_fd, parent_rel) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                self.rollback_created(root_fd, &base, &created_dirs);
+                                return Err(e);
                             }
-                            error!("ensure_child(V2): Failed to create cgroup {}: {}", name, e);
-                            return Err(control_error(&target_dir, e));
+                        };
+                        match mkdirat(&parent_fd, leaf, Mode::from_raw_mode(0o755)) {
+                            Ok(()) => created_dirs.push(target_dir.clone()),
+                            Err(Errno::EXIST) => {}
+                            Err(e) => {
+                                self.rollback_created(root_fd, &base, &created_dirs);
+                                error!("ensure_child(V2): Failed to create cgroup {}: {}", name, e);
+                                return Err(control_error(&target_dir, io::Error::from(e)));
+                            }
                         }
+                    }
+                    Err(e) => {
+                        self.rollback_created(root_fd, &base, &created_dirs);
+                        return Err(e);
                     }
                 }
                 Ok((target_dir, created_dirs))
@@ -822,11 +1242,169 @@ impl CgroupManager {
             }
         }
     }
+
+    fn stat_inode_impl(&self, target: &Path) -> CgroupResult<u64> {
+        let (root_fd, root_path) = self.require_owned_root()?;
+        let rel = relative_to_root(target, &root_path)?;
+        let dirfd = open_dir_beneath(root_fd, rel)?;
+        let meta = fs::File::from(dirfd)
+            .metadata()
+            .map_err(|e| control_error(target, e))?;
+        Ok(meta.ino())
+    }
+
+    fn is_empty_impl(&self, target: &Path) -> bool {
+        let Ok((root_fd, root_path)) = self.require_owned_root() else {
+            return false;
+        };
+        let Ok(rel) = relative_to_root(target, &root_path) else {
+            return false;
+        };
+        let Ok(dirfd) = open_dir_beneath(root_fd, rel) else {
+            return false;
+        };
+        if dir_has_child_dir(&dirfd) {
+            return false;
+        }
+        if let Ok(events) = read_file_beneath(&dirfd, "cgroup.events") {
+            return matches!(parse_cgroup_events_populated(&events), Some(false));
+        }
+        match read_file_beneath(&dirfd, "cgroup.procs") {
+            Ok(procs) => procs.trim().is_empty(),
+            Err(_) => false,
+        }
+    }
+
+    fn delete_impl(
+        &self,
+        target: &Path,
+        attempts: u8,
+        backoff: Duration,
+        sleep: &dyn Fn(Duration),
+        remove_dir: Option<RemoveDirHook<'_>>,
+    ) -> CgroupResult<usize> {
+        if !self.is_removable_owned(target) {
+            return Err(CgroupError::Foreign);
+        }
+        if remove_dir.is_none() {
+            let _ = self.require_owned_root()?;
+        }
+        let mut retries = 0;
+        let mut eintr_left: u8 = 8;
+        let mut attempt: u8 = 0;
+        while attempt < attempts {
+            let result = match remove_dir {
+                Some(hook) => hook(target).map_err(|e| control_error(target, e)),
+                None => self.unlink_dir_beneath(target),
+            };
+            match result {
+                Ok(()) => return Ok(retries),
+                Err(CgroupError::NotFound) => return Ok(retries),
+                Err(CgroupError::Io(e)) if e.raw_os_error() == Some(libc::EINTR) => {
+                    if eintr_left == 0 {
+                        return Err(CgroupError::Io(e));
+                    }
+                    eintr_left -= 1;
+                    continue;
+                }
+                Err(CgroupError::Io(e)) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
+                    return Err(CgroupError::Busy);
+                }
+                Err(CgroupError::Busy) => {
+                    if attempt + 1 == attempts {
+                        return Err(CgroupError::Busy);
+                    }
+                    retries += 1;
+                    attempt += 1;
+                    sleep(backoff);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CgroupError::Busy)
+    }
 }
 
 impl CgroupController for CgroupManager {
+    fn info(&self) -> &CgroupInfo {
+        &self.info
+    }
+
+    fn delegated_root(&self) -> Option<&Path> {
+        self.delegated_root.as_deref()
+    }
+
+    fn resolve(&self, name: &str) -> Option<PathBuf> {
+        self.resolve_target_dir(name)
+    }
+
+    fn resolve_process_path(&self, path: &Path) -> CgroupResult<PathBuf> {
+        CgroupManager::resolve_process_path(self, path)
+    }
+
+    fn is_removable_owned(&self, target: &Path) -> bool {
+        CgroupManager::is_removable_owned(self, target)
+    }
+
+    fn stat_inode(&self, target: &Path) -> CgroupResult<u64> {
+        self.stat_inode_impl(target)
+    }
+
+    fn create_or_adopt(&self, name: &str) -> CgroupResult<(PathBuf, Vec<PathBuf>)> {
+        let target_dir = self.resolve_target(name)?;
+        let ownership = CgroupOwnership::classify(
+            &target_dir,
+            self.delegated_root.as_deref(),
+            self.info.version == CgroupVersion::V2,
+        );
+        if ownership == CgroupOwnership::Foreign {
+            // Foreign existing paths are allowed to be returned as adopted so
+            // `create_cgroup` can apply its policy checks (e.g. refusing
+            // rule-driven `cpu.weight`/`cpu.max` on Foreign targets). A missing
+            // foreign path stays `CgroupError::Foreign` rather than leaking
+            // existence or changing the single-writer error kind.
+            let (mount_fd, mount_path) = self.require_mount_root()?;
+            let rel = relative_to_root(&target_dir, mount_path)?;
+            return match open_dir_beneath(mount_fd, rel) {
+                Ok(_) => Ok((target_dir, Vec::new())),
+                Err(CgroupError::NotFound) => Err(CgroupError::Foreign),
+                Err(e) => Err(e),
+            };
+        }
+        let (root_fd, root_path) = self.require_owned_root()?;
+        let rel = relative_to_root(&target_dir, &root_path)?;
+        match open_dir_beneath(root_fd, rel) {
+            Ok(_) => Ok((target_dir, Vec::new())),
+            Err(CgroupError::NotFound) => self.ensure_child_tracking(name),
+            Err(e) => Err(e),
+        }
+    }
+
     fn ensure_child(&self, name: &str) -> CgroupResult<PathBuf> {
         self.ensure_child_tracking(name).map(|(target, _)| target)
+    }
+
+    fn ensure_cpu(&self, target: &Path) -> CgroupResult<()> {
+        self.ensure_cpu_on_prefix(target, false).map(|_| ())
+    }
+
+    fn is_empty(&self, target: &Path) -> bool {
+        self.is_empty_impl(target)
+    }
+
+    fn reset_cpu_settings(&self, target: &Path) -> CgroupResult<()> {
+        CgroupManager::reset_cpu_settings(self, target)
+    }
+
+    fn delete(
+        &self,
+        target: &Path,
+        attempts: u8,
+        backoff: Duration,
+        sleep: &dyn Fn(Duration),
+        remove_dir: Option<RemoveDirHook<'_>>,
+    ) -> CgroupResult<usize> {
+        self.delete_impl(target, attempts, backoff, sleep, remove_dir)
     }
 
     fn move_pid(&self, pid: i32, target: &Path) -> CgroupResult<()> {
@@ -850,10 +1428,8 @@ impl CgroupController for CgroupManager {
             return Err(CgroupError::Foreign);
         }
 
-        if !target.exists() {
-            debug!("move_pid: Cgroup {:?} does not exist.", target);
-            return Err(CgroupError::NotFound);
-        }
+        let (root_fd, root_path) = self.require_owned_root()?;
+        let rel = relative_to_root(target, &root_path)?;
 
         let procs_file = if self.info.version == CgroupVersion::V2 {
             "cgroup.procs"
@@ -862,12 +1438,7 @@ impl CgroupController for CgroupManager {
         };
         let procs_path = target.join(procs_file);
 
-        // Open first. The open depends on nothing but the target, so doing it
-        // before the pid reads below keeps the PID-reuse window — the span
-        // between the last time we look at the process and the moment the kernel
-        // acts on what we read — down to a single read immediately followed by
-        // the write.
-        let mut file = match open_control(target, procs_file) {
+        let mut file = match open_file_beneath(root_fd, rel, procs_file, OFlags::WRONLY) {
             Ok(file) => file,
             Err(e) => {
                 debug!("move_pid: Failed to open {:?}: {}", procs_path, e);
@@ -1013,12 +1584,16 @@ impl CgroupController for CgroupManager {
         };
         let period_line = control_line(&mut period_buf, format_args!("{period}\n"));
 
+        let (root_fd, root_path) = self.require_owned_root()?;
+        let rel = relative_to_root(target, &root_path)?;
+
         if self.info.version == CgroupVersion::V2 {
             let max_file = target.join("cpu.max");
-            let mut f = open_control(target, "cpu.max").map_err(|e| {
-                error!("set_cpu_max: Failed to open {:?}: {}", max_file, e);
-                e
-            })?;
+            let mut f =
+                open_file_beneath(root_fd, rel, "cpu.max", OFlags::WRONLY).map_err(|e| {
+                    error!("set_cpu_max: Failed to open {:?}: {}", max_file, e);
+                    e
+                })?;
             if let Err(e) = write_control_line(&mut f, quota_line) {
                 error!("set_cpu_max: Failed to write {:?}: {}", max_file, e);
                 return Err(control_error(&max_file, e));
@@ -1026,14 +1601,16 @@ impl CgroupController for CgroupManager {
         } else {
             let period_file = target.join("cpu.cfs_period_us");
             let quota_file = target.join("cpu.cfs_quota_us");
-            let mut pf = open_control(target, "cpu.cfs_period_us").map_err(|e| {
-                error!("set_cpu_max: Failed to open {:?}: {}", period_file, e);
-                e
-            })?;
-            let mut qf = open_control(target, "cpu.cfs_quota_us").map_err(|e| {
-                error!("set_cpu_max: Failed to open {:?}: {}", quota_file, e);
-                e
-            })?;
+            let mut pf = open_file_beneath(root_fd, rel, "cpu.cfs_period_us", OFlags::WRONLY)
+                .map_err(|e| {
+                    error!("set_cpu_max: Failed to open {:?}: {}", period_file, e);
+                    e
+                })?;
+            let mut qf = open_file_beneath(root_fd, rel, "cpu.cfs_quota_us", OFlags::WRONLY)
+                .map_err(|e| {
+                    error!("set_cpu_max: Failed to open {:?}: {}", quota_file, e);
+                    e
+                })?;
             let line = quota_line.to_vec();
             let period_path = period_file.clone();
             let quota_path = quota_file.clone();
@@ -1055,6 +1632,15 @@ impl CgroupController for CgroupManager {
     fn set_cpu_weight(&self, target: &Path, weight: u32) -> CgroupResult<()> {
         self.set_cpu_weight_with_policy(target, weight, ForeignCpuWeightPolicy::Warn)
     }
+
+    fn set_cpu_weight_with_policy(
+        &self,
+        target: &Path,
+        weight: u32,
+        policy: ForeignCpuWeightPolicy,
+    ) -> CgroupResult<()> {
+        CgroupManager::set_cpu_weight_with_policy(self, target, weight, policy)
+    }
 }
 
 impl CgroupManager {
@@ -1073,42 +1659,53 @@ impl CgroupManager {
             self.info.version == CgroupVersion::V2,
         );
 
-        if ownership == CgroupOwnership::Foreign {
-            match policy {
-                ForeignCpuWeightPolicy::Skip => {
-                    debug!(
-                        "set_cpu_weight: Skipping foreign target {:?} (foreign_cgroup_cpu_weight_policy=skip)",
-                        target
-                    );
-                    return Err(CgroupError::Foreign);
-                }
-                ForeignCpuWeightPolicy::Warn => {
-                    let message = format!(
-                        "Writing cpu.weight to foreign cgroup {}: systemd owns this cgroup and \
-                         may overwrite the value on reload or property updates. Set \
-                         foreign_cgroup_cpu_weight_policy=skip for strict single-writer \
-                         containment, or =allow to silence this warning.",
-                        target.display()
-                    );
-                    Self::report_once(&self.reported_foreign_weight, target, || message);
-                }
-                ForeignCpuWeightPolicy::Allow => {
-                    debug!(
-                        "set_cpu_weight: Target {:?} is outside the delegated cgroup; attempting optional resource tuning (foreign_cgroup_cpu_weight_policy=allow)",
-                        target
-                    );
-                }
-            }
+        if ownership == CgroupOwnership::Foreign && policy == ForeignCpuWeightPolicy::Skip {
+            debug!(
+                "set_cpu_weight: Skipping foreign target {:?} (foreign_cgroup_cpu_weight_policy=skip)",
+                target
+            );
+            return Err(CgroupError::Foreign);
         }
 
         if self.info.version == CgroupVersion::V2 {
             let weight_val = weight.clamp(1, 10000);
             let weight_file = target.join("cpu.weight");
-            let mut f = open_control(target, "cpu.weight").map_err(|e| {
-                self.report_weightless(target, &weight_file);
-                debug!("set_cpu_weight: Failed to open {:?}: {}", weight_file, e);
-                e
-            })?;
+            let (root_fd, root_path) = if ownership == CgroupOwnership::Foreign {
+                let (fd, path) = self.require_mount_root()?;
+                (fd, path.to_path_buf())
+            } else {
+                self.require_owned_root()?
+            };
+            let rel = relative_to_root(target, &root_path)?;
+            let mut f =
+                open_file_beneath(root_fd, rel, "cpu.weight", OFlags::WRONLY).map_err(|e| {
+                    if matches!(e, CgroupError::NotFound) {
+                        self.report_weightless(target, &weight_file);
+                    }
+                    debug!("set_cpu_weight: Failed to open {:?}: {}", weight_file, e);
+                    e
+                })?;
+            if ownership == CgroupOwnership::Foreign {
+                match policy {
+                    ForeignCpuWeightPolicy::Warn => {
+                        let message = format!(
+                            "Writing cpu.weight to foreign cgroup {}: systemd owns this cgroup and \
+                             may overwrite the value on reload or property updates. Set \
+                             foreign_cgroup_cpu_weight_policy=skip for strict single-writer \
+                             containment, or =allow to silence this warning.",
+                            target.display()
+                        );
+                        Self::report_once(&self.reported_foreign_weight, target, || message);
+                    }
+                    ForeignCpuWeightPolicy::Allow => {
+                        debug!(
+                            "set_cpu_weight: Target {:?} is outside the delegated cgroup; attempting optional resource tuning (foreign_cgroup_cpu_weight_policy=allow)",
+                            target
+                        );
+                    }
+                    ForeignCpuWeightPolicy::Skip => unreachable!(),
+                }
+            }
             let mut buf = [0u8; 48];
             let line = control_line(&mut buf, format_args!("{}\n", weight_val));
             if let Err(e) = f.write_all(line) {
@@ -1121,17 +1718,22 @@ impl CgroupManager {
                 return Err(error);
             }
         } else {
+            let (root_fd, root_path) = self.require_owned_root()?;
+            let rel = relative_to_root(target, &root_path)?;
             // Deliberately linear, matching systemd's `CPUWeight` → `cpu.shares`
             // mapping. crun uses a logarithmic mapping; switching to it would
             // change the meaning of every existing `.cgroups` rule on v1.
             let shares = (weight as f32 / 100.0 * 1024.0) as u32;
             let shares = shares.clamp(2, 262144);
             let shares_file = target.join("cpu.shares");
-            let mut f = open_control(target, "cpu.shares").map_err(|e| {
-                self.report_weightless(target, &shares_file);
-                debug!("set_cpu_weight: Failed to open {:?}: {}", shares_file, e);
-                e
-            })?;
+            let mut f =
+                open_file_beneath(root_fd, rel, "cpu.shares", OFlags::WRONLY).map_err(|e| {
+                    if matches!(e, CgroupError::NotFound) {
+                        self.report_weightless(target, &shares_file);
+                    }
+                    debug!("set_cpu_weight: Failed to open {:?}: {}", shares_file, e);
+                    e
+                })?;
             let mut buf = [0u8; 48];
             let line = control_line(&mut buf, format_args!("{}\n", shares));
             if let Err(e) = f.write_all(line) {

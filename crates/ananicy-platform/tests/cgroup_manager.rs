@@ -1023,3 +1023,196 @@ fn cgroup_name_escaping_and_bounds_are_enforced() {
     assert!(cg_needs_escape(&"a".repeat(256)));
     assert!(!cg_needs_escape("valid-app.scope"));
 }
+
+#[test]
+fn openat2_unavailable_fails_closed_for_all_mutations() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let child = ananicy_service.join("existing.scope");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("cpu.max"), "max 100000\n").unwrap();
+    fs::write(child.join("cpu.weight"), "100\n").unwrap();
+    fs::write(child.join("cgroup.procs"), "").unwrap();
+
+    let mgr = manager(ananicy_service, info.mount_point).with_openat2_unavailable();
+    assert!(matches!(
+        mgr.create_or_adopt("new.scope"),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        mgr.move_pid(42, &child),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        mgr.set_cpu_max(&child, CpuQuota::Percentage(50)),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        mgr.set_cpu_weight_with_policy(
+            &child,
+            200,
+            ananicy_core::config::ForeignCpuWeightPolicy::Warn
+        ),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        mgr.reset_cpu_settings(&child),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        mgr.delete(&child, 1, Duration::ZERO, &|_| {}, None),
+        Err(CgroupError::NoController)
+    ));
+    assert!(!mgr.is_empty(&child));
+}
+
+#[test]
+fn default_delete_uses_pinned_dirfd_unlinkat() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let mgr = manager(ananicy_service, info.mount_point);
+    let child = mgr.ensure_child("unlinkat-test.scope").unwrap();
+    assert!(child.is_dir());
+
+    let retries = mgr
+        .delete(&child, 2, Duration::ZERO, &|_| {}, None)
+        .expect("pinned unlinkat should remove empty owned dir");
+    assert_eq!(retries, 0);
+    assert!(!child.exists());
+}
+
+#[test]
+fn cgroups_facade_accepts_custom_trait_object_controller() {
+    use {
+        ananicy_platform::cgroups::{
+            CgroupApplyStatus, CgroupSettings, clear_created_registry, create_cgroup,
+            reset_cgroup_detection, set_controller_for_tests,
+        },
+        std::sync::Arc,
+    };
+
+    let fake = Arc::new(FakeController::new());
+    set_controller_for_tests(fake.clone());
+    let status = create_cgroup("trait-object.scope", CgroupSettings::default());
+    assert_eq!(status, CgroupApplyStatus::Applied { created: true });
+    assert!(
+        fake.hierarchy()
+            .delegated_root
+            .join("trait-object.scope")
+            .is_dir()
+    );
+    clear_created_registry();
+    reset_cgroup_detection();
+}
+
+#[test]
+fn openat2_blocks_symlinks_on_read_write_adopt_and_delete() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let outside = info.mount_point.join("user.slice/outside.scope");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("cpu.max"), "max 100000\n").unwrap();
+    fs::write(outside.join("cpu.weight"), "100\n").unwrap();
+    fs::write(outside.join("cgroup.procs"), "").unwrap();
+
+    // Symlinked directory inside delegated root pointing outside.
+    let link_dir = ananicy_service.join("sym.scope");
+    std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+    let mgr = manager(ananicy_service.clone(), info.mount_point.clone());
+
+    assert!(matches!(
+        mgr.create_or_adopt("sym.scope"),
+        Err(CgroupError::Io(_))
+    ));
+    assert!(matches!(mgr.stat_inode(&link_dir), Err(CgroupError::Io(_))));
+    assert!(!mgr.is_empty(&link_dir));
+    assert!(matches!(
+        mgr.set_cpu_max(&link_dir, CpuQuota::Percentage(50)),
+        Err(CgroupError::Io(_))
+    ));
+    assert!(matches!(
+        mgr.delete(&link_dir, 1, Duration::ZERO, &|_| {}, None),
+        Err(CgroupError::Io(_))
+    ));
+
+    // Symlinked control file inside a real Owned directory.
+    let real = mgr.ensure_child("real.scope").unwrap();
+    std::os::unix::fs::symlink(outside.join("cpu.max"), real.join("cpu.max")).unwrap();
+    std::os::unix::fs::symlink(outside.join("cpu.weight"), real.join("cpu.weight")).unwrap();
+    assert!(matches!(
+        mgr.set_cpu_max(&real, CpuQuota::Percentage(50)),
+        Err(CgroupError::Io(_))
+    ));
+    assert!(matches!(
+        mgr.set_cpu_weight_with_policy(
+            &real,
+            300,
+            ananicy_core::config::ForeignCpuWeightPolicy::Warn
+        ),
+        Err(CgroupError::Io(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(outside.join("cpu.max")).unwrap(),
+        "max 100000\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("cpu.weight")).unwrap(),
+        "100\n"
+    );
+}
+
+#[test]
+fn create_or_adopt_missing_foreign_returns_foreign_not_not_found() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let mgr = manager(ananicy_service, info.mount_point);
+    assert!(matches!(
+        mgr.create_or_adopt("/user.slice/does-not-exist"),
+        Err(CgroupError::Foreign)
+    ));
+}
+
+#[test]
+fn is_empty_checks_real_child_dirs_and_ignores_symlinks_and_files() {
+    let (_temp, info, ananicy_service) = delegated_v2_hierarchy();
+    let mgr = manager(ananicy_service, info.mount_point.clone());
+    let target = mgr.ensure_child("dir-scan.scope").unwrap();
+    fs::write(target.join("cgroup.procs"), "").unwrap();
+
+    // Regular file does not make it non-empty.
+    fs::write(target.join("note.txt"), "hi").unwrap();
+    assert!(mgr.is_empty(&target));
+
+    // Symlink to a directory is NOT a child cgroup directory.
+    let external = info.mount_point.join("ext");
+    fs::create_dir_all(&external).unwrap();
+    std::os::unix::fs::symlink(&external, target.join("sym-child")).unwrap();
+    assert!(mgr.is_empty(&target));
+
+    // Real child directory makes it non-empty.
+    fs::create_dir(target.join("real-child")).unwrap();
+    assert!(!mgr.is_empty(&target));
+}
+
+#[test]
+fn v1_default_delete_and_openat2_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().to_path_buf();
+    fs::create_dir(mount.join("cpu")).unwrap();
+    let mgr = CgroupManager::new_with_root(
+        CgroupInfo {
+            version: CgroupVersion::V1,
+            mount_point: mount.clone(),
+        },
+        None,
+    );
+    let child = mgr.ensure_child("v1-del").unwrap();
+    assert!(child.is_dir());
+
+    let disabled = mgr.clone().with_openat2_unavailable();
+    assert!(matches!(
+        disabled.create_or_adopt("v1-blocked"),
+        Err(CgroupError::NoController)
+    ));
+    assert!(matches!(
+        disabled.set_cpu_max(&child, CpuQuota::Percentage(50)),
+        Err(CgroupError::NoController)
+    ));
+    assert!(child.is_dir());
+}

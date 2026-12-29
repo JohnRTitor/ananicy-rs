@@ -17,7 +17,6 @@ use {
         cgroups::CpuQuota,
     },
     std::{
-        cell::RefCell,
         collections::HashMap,
         fs, io,
         path::{Path, PathBuf},
@@ -128,22 +127,29 @@ pub struct RecordedWrite {
 /// A recording `CgroupController` over [`SimHierarchy`].
 pub struct FakeController {
     hierarchy: SimHierarchy,
-    failures: RefCell<HashMap<&'static str, Failure>>,
-    writes: RefCell<Vec<RecordedWrite>>,
+    info: CgroupInfo,
+    failures: std::sync::Mutex<HashMap<&'static str, Failure>>,
+    writes: std::sync::Mutex<Vec<RecordedWrite>>,
 }
 
 impl FakeController {
     pub fn new() -> Self {
+        let hierarchy = SimHierarchy::new();
+        let info = CgroupInfo {
+            version: CgroupVersion::V2,
+            mount_point: hierarchy.mount_point.clone(),
+        };
         Self {
-            hierarchy: SimHierarchy::new(),
-            failures: RefCell::new(HashMap::new()),
-            writes: RefCell::new(Vec::new()),
+            hierarchy,
+            info,
+            failures: std::sync::Mutex::new(HashMap::new()),
+            writes: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Makes `operation` fail on every call. The names match the trait methods.
     pub fn failing(self, operation: &'static str, failure: Failure) -> Self {
-        self.failures.borrow_mut().insert(operation, failure);
+        self.failures.lock().unwrap().insert(operation, failure);
         self
     }
 
@@ -152,7 +158,7 @@ impl FakeController {
     }
 
     pub fn writes(&self) -> Vec<RecordedWrite> {
-        self.writes.borrow().clone()
+        self.writes.lock().unwrap().clone()
     }
 
     /// All lines written to files named `file`, in order.
@@ -165,7 +171,7 @@ impl FakeController {
     }
 
     fn check(&self, operation: &'static str) -> CgroupResult<()> {
-        match self.failures.borrow().get(operation) {
+        match self.failures.lock().unwrap().get(operation) {
             Some(failure) => Err((*failure).into_error()),
             None => Ok(()),
         }
@@ -176,7 +182,7 @@ impl FakeController {
     }
 
     fn record(&self, target: &Path, file: &str, line: String) {
-        self.writes.borrow_mut().push(RecordedWrite {
+        self.writes.lock().unwrap().push(RecordedWrite {
             path: target.join(file),
             line,
         });
@@ -190,6 +196,49 @@ impl Default for FakeController {
 }
 
 impl CgroupController for FakeController {
+    fn info(&self) -> &CgroupInfo {
+        &self.info
+    }
+
+    fn delegated_root(&self) -> Option<&Path> {
+        Some(&self.hierarchy.delegated_root)
+    }
+
+    fn resolve(&self, name: &str) -> Option<PathBuf> {
+        self.hierarchy.manager().resolve_target_dir(name)
+    }
+
+    fn resolve_process_path(&self, path: &Path) -> CgroupResult<PathBuf> {
+        self.hierarchy.manager().resolve_process_path(path)
+    }
+
+    fn is_removable_owned(&self, target: &Path) -> bool {
+        self.hierarchy.manager().is_removable_owned(target)
+    }
+
+    fn stat_inode(&self, target: &Path) -> CgroupResult<u64> {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(target)
+            .map(|m| m.ino())
+            .map_err(CgroupError::from)
+    }
+
+    fn create_or_adopt(&self, name: &str) -> CgroupResult<(PathBuf, Vec<PathBuf>)> {
+        let target = self
+            .hierarchy
+            .manager()
+            .resolve_target_dir(name)
+            .ok_or_else(|| CgroupError::InvalidName(name.to_string()))?;
+        let existed = target.exists();
+        let target = self.ensure_child(name)?;
+        let created = if existed {
+            Vec::new()
+        } else {
+            vec![target.clone()]
+        };
+        Ok((target, created))
+    }
+
     fn ensure_child(&self, name: &str) -> CgroupResult<PathBuf> {
         self.check("ensure_child")?;
         let target = self
@@ -223,6 +272,42 @@ impl CgroupController for FakeController {
             fs::create_dir_all(&target).map_err(CgroupError::from)?;
         }
         Ok(target)
+    }
+
+    fn ensure_cpu(&self, target: &Path) -> CgroupResult<()> {
+        if self.owned(target) {
+            let subtree_control = target.join("cgroup.subtree_control");
+            if subtree_control.exists() {
+                self.record(target, "cgroup.subtree_control", "+cpu\n".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self, target: &Path) -> bool {
+        self.hierarchy.manager().is_empty(target)
+    }
+
+    fn reset_cpu_settings(&self, target: &Path) -> CgroupResult<()> {
+        if !self.is_removable_owned(target) {
+            return Err(CgroupError::Foreign);
+        }
+        let max = self.set_cpu_max(target, CpuQuota::Unlimited);
+        let weight = self.set_cpu_weight(target, 100);
+        max.and(weight)
+    }
+
+    fn delete(
+        &self,
+        target: &Path,
+        attempts: u8,
+        backoff: std::time::Duration,
+        sleep: &dyn Fn(std::time::Duration),
+        remove_dir: Option<ananicy_platform::cgroup::manager::RemoveDirHook<'_>>,
+    ) -> CgroupResult<usize> {
+        self.hierarchy
+            .manager()
+            .delete(target, attempts, backoff, sleep, remove_dir)
     }
 
     fn move_pid(&self, pid: i32, target: &Path) -> CgroupResult<()> {
@@ -264,7 +349,23 @@ impl CgroupController for FakeController {
     }
 
     fn set_cpu_weight(&self, target: &Path, weight: u32) -> CgroupResult<()> {
+        self.set_cpu_weight_with_policy(
+            target,
+            weight,
+            ananicy_core::config::ForeignCpuWeightPolicy::Warn,
+        )
+    }
+
+    fn set_cpu_weight_with_policy(
+        &self,
+        target: &Path,
+        weight: u32,
+        policy: ananicy_core::config::ForeignCpuWeightPolicy,
+    ) -> CgroupResult<()> {
         self.check("set_cpu_weight")?;
+        if !self.owned(target) && policy == ananicy_core::config::ForeignCpuWeightPolicy::Skip {
+            return Err(CgroupError::Foreign);
+        }
         if !target.join("cpu.weight").exists() {
             return Err(CgroupError::NotFound);
         }

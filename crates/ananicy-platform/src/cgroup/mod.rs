@@ -54,6 +54,7 @@ impl CgroupError {
                 Some(libc::EACCES | libc::EPERM) => CgroupFailureKind::PermissionDenied,
                 Some(libc::EBUSY) => CgroupFailureKind::Busy,
                 Some(libc::ESRCH) => CgroupFailureKind::Gone,
+                Some(libc::ELOOP | libc::EXDEV) => CgroupFailureKind::InvalidName,
                 _ if e.kind() == io::ErrorKind::NotFound => CgroupFailureKind::NotFound,
                 _ => CgroupFailureKind::Io,
             },

@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
-    fmt, fs, io,
-    os::unix::fs::MetadataExt,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
@@ -22,25 +21,20 @@ use {
 use crate::{
     cgroup::{
         CgroupError,
-        manager::{CgroupController, CgroupManager, no_symlink_component},
-        ownership::cgroup_procs_is_empty,
+        manager::{CgroupController, CgroupManager},
     },
     mounts::{CgroupInfo, get_cgroup_info},
 };
 
-/// The manager for the currently detected hierarchy.
-///
-/// It is built on first use and then reused, so a running daemon does not
-/// re-read the mount table for every process it tunes. Caching it is only safe
-/// while [`reset_cgroup_detection`] exists to drop it again: the
-/// `cgroup_realtime_workaround` re-creates the cgroups after a short delay
-/// because systemd may only just have created the delegated subtree, and a
-/// cached manager would keep resolving names against the hierarchy as it looked
-/// before that.
-static MANAGER: RwLock<Option<Arc<CgroupManager>>> = RwLock::new(None);
+pub use crate::cgroup::manager::parse_cgroup_events_populated;
+
+/// The manager for the currently detected hierarchy, held strictly behind the
+/// [`CgroupController`] trait so this façade cannot bypass the abstraction or
+/// scatter direct cgroupfs I/O.
+static MANAGER: RwLock<Option<Arc<dyn CgroupController + Send + Sync>>> = RwLock::new(None);
 
 /// The cgroup manager, building it from the current detection on first use.
-fn get_manager() -> Option<Arc<CgroupManager>> {
+fn get_manager() -> Option<Arc<dyn CgroupController + Send + Sync>> {
     if let Some(cached) = MANAGER.read().ok().and_then(|guard| guard.clone()) {
         return Some(cached);
     }
@@ -197,42 +191,20 @@ pub fn create_cgroup(cgroup_name: &str, settings: CgroupSettings) -> CgroupApply
         };
     };
 
-    // Resolved once. `cgroup_exists` used to answer this by resolving the target
-    // and dropping the result, and then the branch that acted on the answer
-    // resolved the same name again — two identical `PathBuf`s built to ask one
-    // question, on a path that runs for every `.cgroups` rule at every reload.
-    let (target, created_dirs) = match manager.resolve_target_dir(cgroup_name) {
-        Some(target) if target.exists() => {
-            // `Path::exists()` follows symlinks: an adopted cgroup whose path
-            // crosses a link would let a control-file write land outside the
-            // delegated subtree. Apply the same guard as the creation path.
-            if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
-                debug!("cgroup {cgroup_name} rejected: {e}");
-                return CgroupApplyStatus::Failed { kind: e.kind() };
-            }
-            // systemd clears delegated controllers on every fresh start
-            // (core/cgroup.c), so an existing cgroup is not proof that `+cpu`
-            // is still enabled in its parent. Re-check/re-enable on adoption
-            // just as the creation path does, or this rule's quota and weight
-            // silently become no-ops.
-            if let Some(parent) = target.parent()
-                && let Err(e) = manager.ensure_cpu_on_prefix(parent, false)
+    let (target, created_dirs) = match manager.create_or_adopt(cgroup_name) {
+        Ok((target, created_dirs)) => {
+            if created_dirs.is_empty()
+                && let Some(parent) = target.parent()
+                && let Err(e) = manager.ensure_cpu(parent)
             {
                 debug!("cgroup {cgroup_name}: could not re-enable cpu on parent: {e}");
             }
-            (target, Vec::new())
+            (target, created_dirs)
         }
-        // Either there is no hierarchy to name a path in, or the cgroup is not
-        // there yet. Both are `ensure_child_tracking`'s to answer, and it
-        // returns every directory it created so nested intermediates are
-        // cleaned up too.
-        _ => match manager.ensure_child_tracking(cgroup_name) {
-            Ok((target, created_dirs)) => (target, created_dirs),
-            Err(e) => {
-                debug!("cgroup {cgroup_name} not created: {e}");
-                return CgroupApplyStatus::Failed { kind: e.kind() };
-            }
-        },
+        Err(e) => {
+            debug!("cgroup {cgroup_name} not created: {e}");
+            return CgroupApplyStatus::Failed { kind: e.kind() };
+        }
     };
 
     let created = created_dirs.iter().any(|dir| dir == &target);
@@ -286,10 +258,11 @@ pub fn create_cgroup(cgroup_name: &str, settings: CgroupSettings) -> CgroupApply
         if !manager.is_removable_owned(dir) {
             continue;
         }
+        let inode = manager.stat_inode(dir).ok();
         if dir == &target {
-            record_created(cgroup_name, dir);
+            record_created_with_inode(cgroup_name, dir, inode);
         } else if let Ok(rel) = dir.strip_prefix(base) {
-            record_created(&rel.to_string_lossy(), dir);
+            record_created_with_inode(&rel.to_string_lossy(), dir, inode);
         }
     }
 
@@ -332,8 +305,12 @@ fn created_registry() -> &'static CreatedRegistry {
 }
 
 fn record_created(name: &str, path: &Path) {
+    let inode = get_manager().and_then(|mgr| mgr.stat_inode(path).ok());
+    record_created_with_inode(name, path, inode);
+}
+
+fn record_created_with_inode(name: &str, path: &Path, inode: Option<u64>) {
     if let Ok(mut registry) = created_registry().lock() {
-        let inode = fs::metadata(path).ok().map(|meta| meta.ino());
         registry.insert(
             path.to_path_buf(),
             CreatedEntry {
@@ -375,6 +352,15 @@ pub fn set_cgroup_manager_for_tests(info: CgroupInfo, delegated_root: Option<Pat
     }
 }
 
+/// Installs an arbitrary `CgroupController` trait object (used to verify that
+/// `cgroups.rs` routes strictly through the abstraction).
+#[doc(hidden)]
+pub fn set_controller_for_tests(controller: Arc<dyn CgroupController + Send + Sync>) {
+    if let Ok(mut guard) = MANAGER.write() {
+        *guard = Some(controller);
+    }
+}
+
 /// Adds an entry to the created-cgroup registry, for tests that need to model
 /// a cgroup created earlier in this run without going through `create_cgroup`.
 #[doc(hidden)]
@@ -405,7 +391,19 @@ impl Default for ReconcileOptions {
     fn default() -> Self {
         Self {
             sleep: Arc::new(thread::sleep as fn(Duration)),
-            remove_dir: Arc::new(|path: &Path| fs::remove_dir(path)),
+            remove_dir: Arc::new(|path: &Path| {
+                let manager = get_manager()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cgroup manager"))?;
+                manager
+                    .delete(path, 1, Duration::ZERO, &|_| {}, None)
+                    .map(|_| ())
+                    .map_err(|e| match e {
+                        CgroupError::Io(io_err) => io_err,
+                        CgroupError::NotFound => io::Error::from_raw_os_error(libc::ENOENT),
+                        CgroupError::Busy => io::Error::from_raw_os_error(libc::EBUSY),
+                        other => io::Error::other(other.to_string()),
+                    })
+            }),
         }
     }
 }
@@ -446,13 +444,21 @@ pub struct ReconcileSummary {
 /// `active_names` is the *new* rule set: a directory is removed only when no
 /// currently installed rule still asks for that name.
 pub fn reconcile_cgroups(active_names: &[String]) -> ReconcileSummary {
-    reconcile_cgroups_with(active_names, &ReconcileOptions::default())
+    reconcile_cgroups_inner(active_names, &thread::sleep, None)
 }
 
 /// The injectable form of [`reconcile_cgroups`], used by hermetic tests.
 pub fn reconcile_cgroups_with(
     active_names: &[String],
     options: &ReconcileOptions,
+) -> ReconcileSummary {
+    reconcile_cgroups_inner(active_names, &*options.sleep, Some(&*options.remove_dir))
+}
+
+fn reconcile_cgroups_inner(
+    active_names: &[String],
+    sleep: &dyn Fn(Duration),
+    remove_dir: Option<crate::cgroup::manager::RemoveDirHook<'_>>,
 ) -> ReconcileSummary {
     let mut summary = ReconcileSummary::default();
     let Some(manager) = get_manager() else {
@@ -482,7 +488,7 @@ pub fn reconcile_cgroups_with(
     // removing one rule must not delete a cgroup the other still asks for.
     let active_paths: Vec<PathBuf> = active_names
         .iter()
-        .filter_map(|name| manager.resolve_target_dir(name))
+        .filter_map(|name| manager.resolve(name))
         .collect();
 
     for (name, path, inode) in entries {
@@ -512,16 +518,42 @@ pub fn reconcile_cgroups_with(
         // One metadata read classifies both existence and identity. A separate
         // `exists()` followed by `metadata()` would report "recreated" for a
         // path that was simply deleted in between.
-        let metadata = match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let current_inode = match manager.stat_inode(&path) {
+            Ok(ino) => ino,
+            Err(CgroupError::NotFound) => {
                 summary.missing += 1;
                 forget_created(&path);
                 continue;
             }
-            Err(_) => continue,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::EXDEV | libc::ENOTDIR)
+                ) =>
+            {
+                warn!(
+                    "Cgroup '{}' at {} failed openat2 confinement check ({}); refusing to touch \
+                     it and dropping its ledger entry",
+                    name,
+                    path.display(),
+                    error
+                );
+                summary.skipped_recreated += 1;
+                forget_created(&path);
+                continue;
+            }
+            Err(error) => {
+                warn!(
+                    "Could not inspect cgroup '{}' at {}: {}; keeping ledger entry",
+                    name,
+                    path.display(),
+                    error
+                );
+                summary.failures += 1;
+                continue;
+            }
         };
-        if inode.is_some_and(|recorded| recorded != metadata.ino()) {
+        if inode.is_some_and(|recorded| recorded != current_inode) {
             warn!(
                 "Cgroup '{}' at {} was recreated by another writer since this run created it; \
                  refusing to reset or remove it",
@@ -535,10 +567,7 @@ pub fn reconcile_cgroups_with(
 
         // Check emptiness first: a cgroup that still holds processes is kept,
         // and keeping it includes keeping the settings the rule applied.
-        // Resetting here would silently undo those settings while the warning
-        // claimed they were preserved. Only entries that will actually be
-        // removed have their defaults restored.
-        if !cgroup_is_empty(&path) {
+        if !manager.is_empty(&path) {
             summary.retained_populated += 1;
             warn!(
                 "Cgroup '{}' at {} still holds processes; keeping it with its settings untouched rather than removing it",
@@ -548,7 +577,7 @@ pub fn reconcile_cgroups_with(
             continue;
         }
 
-        if !still_same_cgroup(&path, inode) {
+        if !still_same_cgroup(manager.as_ref(), &path, inode) {
             summary.skipped_recreated += 1;
             forget_created(&path);
             continue;
@@ -567,7 +596,7 @@ pub fn reconcile_cgroups_with(
         // The emptiness check and the reset were not atomic. Re-check before
         // deleting so a process moved in during the reset is not removed out
         // from under the rule that owns it.
-        if !cgroup_is_empty(&path) {
+        if !manager.is_empty(&path) {
             summary.retained_populated += 1;
             warn!(
                 "Cgroup '{}' at {} became populated while its settings were being reset; \
@@ -578,19 +607,13 @@ pub fn reconcile_cgroups_with(
             continue;
         }
 
-        if !still_same_cgroup(&path, inode) {
+        if !still_same_cgroup(manager.as_ref(), &path, inode) {
             summary.skipped_recreated += 1;
             forget_created(&path);
             continue;
         }
 
-        match manager.remove_cgroup(
-            &path,
-            REMOVE_ATTEMPTS,
-            RETRY_DELAY,
-            &*options.sleep,
-            &*options.remove_dir,
-        ) {
+        match manager.delete(&path, REMOVE_ATTEMPTS, RETRY_DELAY, sleep, remove_dir) {
             Ok(retries) => {
                 summary.removed += 1;
                 summary.busy_retries += retries;
@@ -611,63 +634,13 @@ pub fn reconcile_cgroups_with(
     summary
 }
 
-/// Re-verify identity right before a destructive step. A path deleted and
-/// recreated between our earlier check and the write would otherwise have its
-/// settings reset or be removed on the strength of its name alone.
-fn still_same_cgroup(path: &Path, expected: Option<u64>) -> bool {
+/// Re-verify identity right before a destructive step via the controller's
+/// `openat2`-pinned `fstat`.
+fn still_same_cgroup(manager: &dyn CgroupController, path: &Path, expected: Option<u64>) -> bool {
     match expected {
-        Some(inode) => fs::metadata(path).is_ok_and(|meta| meta.ino() == inode),
-        None => path.exists(),
+        Some(inode) => manager.stat_inode(path).is_ok_and(|ino| ino == inode),
+        None => manager.stat_inode(path).is_ok(),
     }
-}
-
-/// Strictly parses `cgroup.events` for the `populated` key.
-/// Rejects missing, duplicate, or malformed `populated` entries by returning `None`.
-pub fn parse_cgroup_events_populated(content: &str) -> Option<bool> {
-    let mut populated: Option<bool> = None;
-    for line in content.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        if key == "populated" {
-            if populated.is_some() {
-                return None;
-            }
-            let val = parts.next()?;
-            if parts.next().is_some() {
-                return None;
-            }
-            populated = match val {
-                "0" => Some(false),
-                "1" => Some(true),
-                _ => return None,
-            };
-        }
-    }
-    populated
-}
-
-/// Whether a cgroup has no processes, including processes in its children.
-///
-/// `cgroup.events` is the authoritative answer when the kernel exposes it: an
-/// empty `cgroup.procs` can still have tasks in a child cgroup, and `rmdir`
-/// would fail with `ENOTEMPTY`. Older or synthetic hierarchies may only have
-/// `cgroup.procs`; there, an unreadable file means "keep it", never "delete".
-fn cgroup_is_empty(target: &Path) -> bool {
-    // `populated` counts tasks, not child cgroups. An empty child still makes
-    // `rmdir` fail with ENOTEMPTY, so refuse to treat its parent as removable.
-    if let Ok(entries) = fs::read_dir(target)
-        && entries
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-    {
-        return false;
-    }
-    if let Ok(events) = fs::read_to_string(target.join("cgroup.events")) {
-        return matches!(parse_cgroup_events_populated(&events), Some(false));
-    }
-    cgroup_procs_is_empty(target)
 }
 
 fn map_cgroup_error(error: CgroupError) -> PlatformError {
@@ -696,24 +669,14 @@ pub fn add_pid_to_cgroup_with_current(
         });
     }
     let manager = get_manager().ok_or(Unsupported)?;
-
-    // A cgroup is expected to be created first, either by `create_cgroup` or by
-    // a `.cgroups` rule that declares it. Moving a process into a target that
-    // does not exist is reported as `NotFound` instead of creating it here, so
-    // a typo in a rule cannot silently create a cgroup nobody configured.
-    let target = manager.resolve_target_dir(cgroup_name).ok_or(NotFound)?;
-    if !target.exists() {
-        return Err(NotFound);
-    }
-    if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
-        debug!("cgroup {cgroup_name} rejected: {e}");
-        return Err(map_cgroup_error(e));
-    }
+    let target = manager.resolve(cgroup_name).ok_or(NotFound)?;
     // Skip redundant `cgroup.procs` writes when the caller's cached resolver
-    // reports the process is already placed in the target cgroup (v2).
+    // reports the process is already placed in the target cgroup (v2) AND the
+    // pinned target still exists.
     if manager.info().version == crate::cgroup::CgroupVersion::V2
         && let Some(current) = current_cgroup
         && manager.resolve_process_path(current.path.as_path()).ok() == Some(target.clone())
+        && manager.stat_inode(&target).is_ok()
     {
         return Ok(());
     }
@@ -736,20 +699,7 @@ pub fn set_cpu_weight_for_cgroup_with_policy(
     policy: ForeignCpuWeightPolicy,
 ) -> Result<(), PlatformError> {
     let manager = get_manager().ok_or(Unsupported)?;
-    let target = manager.resolve_target_dir(cgroup_name).ok_or(NotFound)?;
-    // The resolver strips the `(deleted)` marker from /proc/<pid>/cgroup. A
-    // deleted-and-recreated path can now name a different cgroup, so never
-    // reweight a path that no longer exists at write time.
-    if !target.exists() {
-        return Err(NotFound);
-    }
-    if let Err(e) = no_symlink_component(&target, &manager.info().mount_point) {
-        debug!("cgroup {cgroup_name} rejected: {e}");
-        return Err(map_cgroup_error(e));
-    }
-    // A complete fix for the delete/recreate window needs a pinned dirfd and
-    // `openat2` (Wave 3 H1); a second path-based metadata read here would not
-    // narrow the gap to `open_control` and would only give false assurance.
+    let target = manager.resolve(cgroup_name).ok_or(NotFound)?;
     match manager.set_cpu_weight_with_policy(&target, weight, policy) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -792,6 +742,7 @@ mod tests {
         let _guard = MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hierarchy = tempfile::tempdir().expect("a temporary hierarchy");
         let mount = hierarchy.path().to_path_buf();
+        fs::create_dir(mount.join("cpu")).expect("v1 cpu controller mount");
 
         *MANAGER.write().expect("an uncontended lock") =
             Some(Arc::new(CgroupManager::new(CgroupInfo {
@@ -856,6 +807,7 @@ mod tests {
     fn a_re_detection_reaches_the_cgroup_operations() {
         let _guard = MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hierarchy = tempfile::tempdir().expect("a temporary hierarchy");
+        fs::create_dir(hierarchy.path().join("cpu")).expect("v1 cpu controller mount");
 
         // Pretend the daemon detected this cgroup v1 hierarchy.
         *MANAGER.write().expect("an uncontended lock") =
@@ -902,24 +854,31 @@ mod tests {
         let cgroup = hierarchy.path().join("cgroup.scope");
         fs::create_dir(&cgroup).expect("a cgroup");
         fs::write(cgroup.join("cgroup.procs"), "").expect("an empty procs file");
+        let mgr = CgroupManager::new_with_root(
+            CgroupInfo {
+                version: CgroupVersion::V2,
+                mount_point: hierarchy.path().to_path_buf(),
+            },
+            Some(hierarchy.path().to_path_buf()),
+        );
 
-        assert!(cgroup_is_empty(&cgroup), "empty procs means empty");
+        assert!(mgr.is_empty(&cgroup), "empty procs means empty");
         fs::write(cgroup.join("cgroup.events"), "populated 1\n").expect("events");
         assert!(
-            !cgroup_is_empty(&cgroup),
+            !mgr.is_empty(&cgroup),
             "a populated child is reported by events, not by the parent's procs"
         );
         fs::write(cgroup.join("cgroup.events"), "populated 0\n").expect("events");
         fs::write(cgroup.join("cgroup.procs"), "42\n").expect("procs");
         assert!(
-            cgroup_is_empty(&cgroup),
+            mgr.is_empty(&cgroup),
             "events is authoritative even when procs disagrees"
         );
         fs::remove_file(cgroup.join("cgroup.events")).expect("remove events");
-        assert!(!cgroup_is_empty(&cgroup));
+        assert!(!mgr.is_empty(&cgroup));
         fs::remove_file(cgroup.join("cgroup.procs")).expect("remove procs");
         assert!(
-            !cgroup_is_empty(&cgroup),
+            !mgr.is_empty(&cgroup),
             "an unreadable procs file must never be mistaken for an empty cgroup"
         );
     }

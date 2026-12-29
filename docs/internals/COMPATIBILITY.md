@@ -409,7 +409,7 @@ indistinguishable from never having looked: this table is the evidence of covera
   | Panic backtrace | custom handler | panic hook |
   | Fuzz targets | 3 | 3 |
   | `sd_notify(Ready)` | subprocess | crate |
-  | BPF test coverage | none | none |
+  | BPF test coverage | none | unit tests in `ananicy-bpf` (run under `nix develop`) |
   | `netlink` `SO_RCVBUF` | default | 8 MiB requested, WARN on refusal |
   | `monitor::restore_x3d` tested | n/a | no |
   | Netlink ENOBUFS recovery | n/a | untested |
